@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 import toggle
@@ -54,7 +56,9 @@ def test_an_unreadable_file_leaves_it_to_the_config(state_file, junk):
 def test_write_is_atomic_and_leaves_no_temp_files(state_file):
     toggle.set_hosted_override(True)
     assert [p.name for p in state_file.parent.iterdir()] == [toggle.STATE_FILE]
-    assert state_file.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        # Windows has no POSIX mode bits: chmod 0600 is accepted but never reported back.
+        assert state_file.stat().st_mode & 0o777 == 0o600
 
 
 def test_status_without_arguments_changes_nothing(state_file, config):
