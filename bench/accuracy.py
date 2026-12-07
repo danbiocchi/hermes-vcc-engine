@@ -325,6 +325,8 @@ def _stock_summary(engine_obj, region):
 
 
 def main() -> int:
+    # Before the chdir below: Hermes's bootstrap can restart the script, and finds it through sys.argv[0].
+    sys.argv[0] = str(Path(__file__).resolve())
     here = Path(__file__).resolve().parent.parent
     cache = Path.home() / ".cache" / "hermes-vcc-engine"
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])

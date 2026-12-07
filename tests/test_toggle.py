@@ -57,7 +57,8 @@ def test_write_is_atomic_and_leaves_no_temp_files(state_file):
     toggle.set_hosted_override(True)
     assert [p.name for p in state_file.parent.iterdir()] == [toggle.STATE_FILE]
     if sys.platform != "win32":
-        # Windows has no POSIX mode bits: chmod 0600 is accepted but never reported back.
+        # The plugin never calls chmod: the file is made by tempfile.mkstemp, which creates it 0600
+        # on POSIX. Windows has no POSIX mode bits, so stat() has no 0600 to report there.
         assert state_file.stat().st_mode & 0o777 == 0o600
 
 

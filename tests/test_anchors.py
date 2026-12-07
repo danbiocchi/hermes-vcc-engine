@@ -129,3 +129,47 @@ def test_prefilters_only_cover_patterns_hermes_has(cc):
     import anchors
 
     assert set(anchors._PREFILTERS) <= {p.pattern for _, p, _ in cc._ANCHOR_PATTERNS}
+
+
+def test_a_pattern_hermes_compiles_with_other_flags_is_scanned_in_full(cc, monkeypatch):
+    """Found in review: the prefilters were found by a pattern's source alone, and every one of them is
+    case-sensitive. A Hermes pattern with the same source and re.IGNORECASE would have lost the matches
+    on the lines a prefilter skips (an uppercase hash, an uppercase URL, a lowercase error name)."""
+    patterns = [(label, re.compile(p.pattern, p.flags | re.IGNORECASE), cap) for label, p, cap in cc._ANCHOR_PATTERNS]
+    monkeypatch.setattr(cc, "_ANCHOR_PATTERNS", patterns)
+    lines = ["commit DEADBEEF01 landed", "see HTTPS://EXAMPLE.COM/some/long/path", "valueerror: boom"]
+    turns = [{"role": "tool", "content": "\n".join(lines + ["plain text line"] * 20)}]
+    index = cc._build_anchor_index(turns)
+    assert "DEADBEEF01" in index and "HTTPS://EXAMPLE.COM" in index and "valueerror" in index
+    assert same(cc, turns)
+
+
+def test_skill_scaffold_is_read_from_where_hermes_defines_it(cc, monkeypatch):
+    import sys
+    import types
+
+    import anchors
+
+    scaffold = anchors._skill_scaffold()
+    if hasattr(cc, "_typed_user_text"):
+        # Without the scaffold the self-check runs with no /skill row and can no longer see a builder
+        # that reads user turns raw.
+        assert scaffold is not None
+        assert anchors._skill_turns()[0]["content"].startswith(scaffold[0])
+        assert len(anchors._skill_turns()) == 3
+    new_home = types.ModuleType("session_rules.turns")
+    new_home._SKILL_INVOCATION_PREFIX, new_home._SINGLE_SKILL_MARKER = "[NEW PREFIX ", "new marker]"
+    old_home = types.ModuleType("agent.skill_commands")
+    old_home._SKILL_INVOCATION_PREFIX, old_home._SINGLE_SKILL_MARKER = "[OLD PREFIX ", "old marker]"
+    monkeypatch.setitem(sys.modules, "session_rules.turns", new_home)
+    monkeypatch.setitem(sys.modules, "agent.skill_commands", old_home)
+    assert anchors._skill_scaffold() == ("[NEW PREFIX ", "new marker]")
+    # a Hermes that no longer re-exports them from the old module, and one that only has the old module
+    monkeypatch.setitem(sys.modules, "agent.skill_commands", types.ModuleType("agent.skill_commands"))
+    assert anchors._skill_scaffold() == ("[NEW PREFIX ", "new marker]")
+    monkeypatch.setitem(sys.modules, "session_rules.turns", types.ModuleType("session_rules.turns"))
+    monkeypatch.setitem(sys.modules, "agent.skill_commands", old_home)
+    assert anchors._skill_scaffold() == ("[OLD PREFIX ", "old marker]")
+    assert anchors._skill_turns()[0]["content"].startswith('[OLD PREFIX "anchor-probe" skill. old marker]')
+    monkeypatch.setitem(sys.modules, "agent.skill_commands", types.ModuleType("agent.skill_commands"))
+    assert anchors._skill_scaffold() is None and len(anchors._skill_turns()) == 2

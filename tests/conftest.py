@@ -5,13 +5,17 @@ HERMES_AGENT_DIR at one (defaults to ~/.hermes/hermes-agent) and run with the sa
 Hermes uses. Without it they skip.
 
 HERMES_HOME is pointed at a throwaway directory before Hermes is imported, so tests never
-read or write a real profile.
+read or write a real profile. The directory is removed when the interpreter exits: from Hermes
+v0.23.3 every compaction writes a copy of each tool result it replaces under
+``<home>/cache/pruned``, so a run leaves several hundred files in it.
 """
 
 from __future__ import annotations
 
+import atexit
 import glob
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -48,12 +52,19 @@ def _hermes_site_packages() -> list[str]:
     return []
 
 
+def _sandbox_profile() -> Path:
+    """A throwaway HERMES_HOME for this process, removed again when the interpreter exits."""
+    home = Path(tempfile.mkdtemp(prefix="vcc-test-home-"))
+    os.environ["HERMES_HOME"] = str(home)
+    atexit.register(shutil.rmtree, home, ignore_errors=True)
+    return home
+
+
 HAVE_HERMES = False
 if (HERMES_DIR / "agent" / "context_compressor.py").is_file():
     _site = _hermes_site_packages()
     # Sandbox the profile only after the probe, which needs the real install to resolve deps.
-    _SANDBOX = Path(tempfile.mkdtemp(prefix="vcc-test-home-"))
-    os.environ["HERMES_HOME"] = str(_SANDBOX)
+    _SANDBOX = _sandbox_profile()
     sys.path.insert(0, str(HERMES_DIR))
     sys.path.extend(p for p in _site if p not in sys.path)
     # Dependencies are already on sys.path. Importing the real bootstrap here would see the
@@ -71,8 +82,7 @@ if (HERMES_DIR / "agent" / "context_compressor.py").is_file():
     except Exception as exc:  # pragma: no cover - environment dependent
         print(f"[vcc tests] Hermes not importable from {HERMES_DIR}: {exc}", file=sys.stderr)
 else:
-    _SANDBOX = Path(tempfile.mkdtemp(prefix="vcc-test-home-"))
-    os.environ["HERMES_HOME"] = str(_SANDBOX)
+    _SANDBOX = _sandbox_profile()
 
 requires_hermes = pytest.mark.skipif(not HAVE_HERMES, reason="needs a Hermes checkout (set HERMES_AGENT_DIR)")
 
@@ -80,3 +90,15 @@ requires_hermes = pytest.mark.skipif(not HAVE_HERMES, reason="needs a Hermes che
 @pytest.fixture()
 def sandbox_home() -> Path:
     return _SANDBOX
+
+
+@pytest.fixture(autouse=True)
+def _row_ids_from_1000():
+    """Each test numbers the messages it builds from 1000, as when it runs alone. The length of a
+    message ref ([#1000] against [#100000]) changes the length of every log line, so a test of the
+    budget fit would otherwise depend on how many messages the tests before it built."""
+    import itertools
+
+    import transcripts
+
+    transcripts._ids = itertools.count(1000)

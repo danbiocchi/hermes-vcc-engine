@@ -21,6 +21,7 @@ On top of that the engine checks this module against Hermes's builder before tru
 
 from __future__ import annotations
 
+import importlib
 import logging
 import re
 from typing import Any, Optional
@@ -28,7 +29,8 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 # How to find the lines that can match each of Hermes's patterns (keyed by exact pattern
-# source, so an upstream edit to a pattern just falls back to a full scan):
+# source, so an upstream edit to a pattern just falls back to a full scan; used only for a pattern
+# compiled with the default flags, case-sensitive with "." stopping at a line break, see _DEFAULT_FLAGS):
 #   ("literals", (...), also)  every match contains one of these strings (str.find, C speed)
 #   ("regex", compiled, also)  same idea, when one regex with a shared literal prefix is faster
 #   ("hexrun", 9, None)        every match contains 9 consecutive ASCII hex digits
@@ -45,6 +47,10 @@ _PREFILTERS: dict[str, tuple[str, Any, Optional[str]]] = {
     r"@[A-Za-z0-9-]{3,30}\b": ("literals", ("@",), None),
     r"https?://[^\s)\"']{10,110}": ("literals", ("http",), None),
 }
+
+# Every prefilter assumes these flags (case-sensitive literals and hex digits, line-local matches). A
+# Hermes pattern compiled with others (re.IGNORECASE, say) is scanned in full.
+_DEFAULT_FLAGS = re.compile("").flags
 
 # bytes.translate table: ASCII hex digit -> b"h", every other byte -> b"."
 _HEX_MASK = bytes(0x68 if chr(b) in "0123456789abcdef" else 0x2E for b in range(256))
@@ -118,14 +124,14 @@ def _hexrun_lines(text: str, run: int, cap: int) -> Optional[list[str]]:
     return lines
 
 
-def _candidate_text(text: str, n_lines: int, pattern_src: str) -> str:
+def _candidate_text(text: str, n_lines: int, pattern: re.Pattern) -> str:
     """The lines of ``text`` that can contain a match, joined exactly as they are in ``text``.
 
     Lines without the required literal cannot match, so leaving them out changes nothing.
     When more than half the lines qualify, scanning the whole text is cheaper and, being the
     original input, trivially gives the same result.
     """
-    spec = _PREFILTERS.get(pattern_src)
+    spec = _PREFILTERS.get(pattern.pattern) if pattern.flags == _DEFAULT_FLAGS else None
     if spec is None:
         return text
     kind, arg, also = spec
@@ -174,7 +180,7 @@ def build(turns: list[dict[str, Any]], cc: Any = None) -> str:
     for label, pattern, cap in cc._ANCHOR_PATTERNS:
         counts: dict[str, int] = {}
         last_seen: dict[str, int] = {}
-        for n, m in enumerate(pattern.finditer(_candidate_text(text, n_lines, pattern.pattern))):
+        for n, m in enumerate(pattern.finditer(_candidate_text(text, n_lines, pattern))):
             val = m.group(0).strip().rstrip(".,;:")
             if val.lower() in noise:
                 continue
@@ -229,16 +235,30 @@ def _fixture() -> list[dict[str, Any]]:
     return turns
 
 
+def _skill_scaffold() -> Optional[tuple[str, str]]:
+    """Hermes's ``/skill`` scaffold prefix and single-skill marker, from where this Hermes defines them.
+
+    They live in ``session_rules.turns`` since Hermes v0.23.3; ``agent.skill_commands`` is the older
+    home and still re-exports them. Without either, the self-check would run without its ``/skill`` row."""
+    for module in ("session_rules.turns", "agent.skill_commands"):
+        try:
+            source = importlib.import_module(module)
+            prefix, marker = source._SKILL_INVOCATION_PREFIX, source._SINGLE_SKILL_MARKER
+        except Exception:
+            continue
+        if isinstance(prefix, str) and isinstance(marker, str):
+            return prefix, marker
+    return None
+
+
 def _skill_turns() -> list[dict[str, Any]]:
     """A ``/skill`` user turn (built from Hermes's own scaffold constants) next to plain user turns."""
     plain = [{"role": "user", "content": "please fix skills/demo/notes.md and fix/user-branch"},
              {"role": "assistant", "content": "[IMPORTANT: not a skill] see skills/demo/reply.py"}]
-    try:
-        from agent import skill_commands as sc
-
-        header = f'{sc._SKILL_INVOCATION_PREFIX}"anchor-probe" skill. {sc._SINGLE_SKILL_MARKER}'
-    except Exception:  # Hermes without slash-skill scaffolds: nothing special to mirror
+    scaffold = _skill_scaffold()
+    if scaffold is None:  # Hermes without slash-skill scaffolds: nothing special to mirror
         return plain
+    header = f'{scaffold[0]}"anchor-probe" skill. {scaffold[1]}'
     body = "\n\nExample: edit skills/probe/example_path.py on fix/probe-branch, see #4242\n"
     return [{"role": "user", "content": header + body}, *plain]
 

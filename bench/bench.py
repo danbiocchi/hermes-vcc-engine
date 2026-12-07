@@ -12,6 +12,15 @@ Run it with the interpreter Hermes itself uses, so the numbers match production:
     ~/.hermes/tools/python-*/bin/python3 -I bench/bench.py --write-golden   # before a change
     ~/.hermes/tools/python-*/bin/python3 -I bench/bench.py --check-golden   # after it
 
+Only ``state.db`` is read from the profile. Hermes itself runs on a throwaway ``HERMES_HOME`` that
+is deleted at exit: from Hermes v0.23.3 every ``compress()`` writes a copy of each tool result it
+replaces to ``<home>/cache/pruned``, and those copies must not pile up in the real profile. The
+throwaway home is made in the system temp directory, never inside a profile: Hermes's bootstrap
+points ``TMPDIR`` at ``<profile>/cache/scratch``, so the directory is chosen before the bootstrap
+runs, and a run that is killed leaves its copies outside the profile. The throwaway home also
+keeps the profile's ``/vcc`` switch out of the run, and the benchmark stops if its engine would
+hand the summary to a model.
+
 ``--repo`` points at another checkout of this plugin (e.g. a worktree of an older tag) to
 time two versions side by side.
 
@@ -23,14 +32,18 @@ so a session that keeps growing in ``state.db`` can't masquerade as a regression
 from __future__ import annotations
 
 import argparse
+import atexit
 import copy
 import gc
 import hashlib
 import json
 import os
+import re
+import shutil
 import sqlite3
 import statistics
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -47,10 +60,90 @@ def _code_dir(repo: Path) -> Path:
 
 
 def _setup(repo: Path, hermes_dir: Path) -> None:
+    temp_dir = _temp_dir_outside_the_profile()  # before the bootstrap, which moves TMPDIR into the profile
     sys.path.insert(0, str(hermes_dir))
     import hermes_bootstrap  # noqa: F401  (activates Hermes's dependency tree)
 
+    _throwaway_home(temp_dir)  # after the bootstrap, which needs the real install to find its dependencies
     sys.path.insert(0, str(_code_dir(repo)))
+
+
+def _temp_dir_outside_the_profile() -> str:
+    """The temp directory as it is without Hermes: where the throwaway home goes.
+
+    Hermes's bootstrap points ``TMPDIR``, ``TMP`` and ``TEMP`` at ``<HERMES_HOME>/cache/scratch`` (unless
+    the user set them) and names that folder in ``HERMES_SCRATCH_DIR``. A throwaway home made after
+    that sits inside the real profile, and a run that is killed leaves the copies of real tool output
+    there. So this is called before the bootstrap. A benchmark started from inside Hermes inherits the
+    redirect: a temp variable that equals ``HERMES_SCRATCH_DIR`` is Hermes's, not the user's (the rule
+    Hermes itself goes by), and is left out of the lookup."""
+    scratch = os.environ.get("HERMES_SCRATCH_DIR", "").strip()
+    hermes_own = {key: os.environ[key] for key in ("TMPDIR", "TMP", "TEMP")
+                  if scratch and os.environ.get(key, "").strip() == scratch}
+    if not hermes_own:
+        return tempfile.gettempdir()
+    for key in hermes_own:
+        del os.environ[key]
+    cached, tempfile.tempdir = tempfile.tempdir, None
+    try:
+        return tempfile.gettempdir()
+    finally:
+        os.environ.update(hermes_own)
+        tempfile.tempdir = cached
+
+
+def _throwaway_home(temp_dir: str) -> Path:
+    """Point ``HERMES_HOME`` at an empty folder in ``temp_dir`` that is removed when the benchmark exits.
+
+    Hermes reads the variable on every use, so everything it writes from here on (the archive copies
+    of compacted tool results above all) lands in this folder and not in a real profile."""
+    home = Path(tempfile.mkdtemp(prefix="vcc-bench-home-", dir=temp_dir))
+    os.environ["HERMES_HOME"] = str(home)
+    atexit.register(shutil.rmtree, home, ignore_errors=True)
+    return home
+
+
+# Hermes v0.23.3 and later archive every tool result a compaction replaces and name the file
+# <home>/cache/pruned/<session>_<UTC second>_<tool>_<8 hex of the call id>[_<n>].<json|txt>, in each
+# stub and in a list at the end of the summary. The home path, the second and the "_<n>" a repeated
+# name gets belong to the run, not to the engine, so they are taken out before hashing. The session,
+# the tool, the call id and the extension stay: a change in which results are archived still shows.
+_ARCHIVE_REF_RE = re.compile(r"[^\s\"']*cache/pruned/([A-Za-z0-9_.-]+)")
+_ARCHIVE_STAMP_RE = re.compile(r"_\d{8}T\d{6}Z_")
+_ARCHIVE_REPEAT_RE = re.compile(r"(_[0-9a-f]{8})_\d+(\.[A-Za-z0-9]+)$")
+_ARCHIVE_LIST_LINE_RE = re.compile(r"- cache/pruned/[A-Za-z0-9_.-]+")
+
+
+def _stable_archive_name(match: "re.Match[str]") -> str:
+    name = _ARCHIVE_STAMP_RE.sub("_STAMP_", match.group(1))
+    return "cache/pruned/" + _ARCHIVE_REPEAT_RE.sub(r"\1\2", name)
+
+
+def stable_archive_refs(value):
+    """``value`` (a string, or messages holding strings) with Hermes's archive file references made
+    independent of the home folder and the clock, so the same compaction hashes the same on every run.
+
+    Hermes sorts its list of archive paths by file name, which starts with the second the file was
+    written in. A run that crosses a second boundary would order the list differently, so each run of
+    list lines is sorted again after the names are stable."""
+    if isinstance(value, str):
+        if "cache/pruned/" not in value:
+            return value
+        lines = _ARCHIVE_REF_RE.sub(_stable_archive_name, value).split("\n")
+        start = None
+        for i in range(len(lines) + 1):
+            listed = i < len(lines) and _ARCHIVE_LIST_LINE_RE.fullmatch(lines[i]) is not None
+            if listed and start is None:
+                start = i
+            elif not listed and start is not None:
+                lines[start:i] = sorted(lines[start:i])
+                start = None
+        return "\n".join(lines)
+    if isinstance(value, dict):
+        return {key: stable_archive_refs(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [stable_archive_refs(item) for item in value]
+    return value
 
 
 def _load_sessions(db_path: Path, min_messages: int) -> list[tuple[str, list[dict]]]:
@@ -150,6 +243,12 @@ def _engine(engine_mod, sid: str):
                                config_context_length=CONTEXT_LENGTH)
     eng.update_model(model="bench/local", context_length=CONTEXT_LENGTH)
     eng._session_id = sid
+    engaged = getattr(eng, "_vcc_engaged", None)  # absent in old releases, which always project
+    if callable(engaged) and not engaged():
+        # The benchmark's model has no endpoint, so the engine counts it as hosted, and with "/vcc off"
+        # in the active profile a hosted model gets Hermes's LLM summary: a real request to a model.
+        raise SystemExit("bench: the engine would hand the summary to a model instead of projecting "
+                         "(is /vcc off set for this HERMES_HOME?); refusing to run")
     return eng
 
 
@@ -235,7 +334,7 @@ def run(args) -> int:
 
         t, out = _median_ms(full_compress, args.repeat)
         row["compress_ms"] = t
-        hashes[f"{sid}|compress"] = _sha(out)
+        hashes[f"{sid}|compress"] = _sha(stable_archive_refs(out))
         rows.append(row)
 
     _report(rows)
@@ -275,6 +374,8 @@ def _golden(args, hashes: dict[str, str]) -> int:
 
 
 def main() -> int:
+    # Before the chdir below: Hermes's bootstrap can restart the script, and finds it through sys.argv[0].
+    sys.argv[0] = str(Path(__file__).resolve())
     here = Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--state-db", default="~/.hermes/state.db")
