@@ -22,11 +22,11 @@ hermes plugins install danbiocchi/hermes-vcc-engine --enable
 hermes config set context.engine vcc
 ```
 
-Restart Hermes: on Hermes v1.0.6 that is the gateway, where every session runs (the CLI, the TUI, the Webapp, Desktop and messaging); on an older Hermes, the CLI or the gateway you use. Each compaction now logs `vcc: projected N turns into M chars in X ms (no LLM call)`.
+Restart Hermes: on Hermes v1.0 and later that is the gateway, where every session runs (the CLI, the TUI, the Webapp, Desktop and messaging); on an older Hermes, the CLI or the gateway you use. Each compaction now logs `vcc: projected N turns into M chars in X ms (no LLM call)`.
 
 To go back, run `hermes config set context.engine compressor`.
 
-It needs Hermes `0.21.7` or newer and has no dependencies. The tests pass on `v0.21.7`, `v0.22.2`, `v0.22.4`, `v0.22.5`, every release from `v0.23.0` to `v0.23.6` and every release from `v1.0.0` to `v1.0.6`. On an older Hermes, the tests for things it does not have are skipped.
+It needs Hermes `0.21.7` or newer and has no dependencies. The tests pass on `v0.21.7`, `v0.22.2`, `v0.22.4`, `v0.22.5`, every release from `v0.23.0` to `v0.23.6` and every release from `v1.0.0` to `v1.0.7`. On an older Hermes, the tests for things it does not have are skipped.
 
 ## Is it for you?
 
@@ -149,7 +149,7 @@ The full list, including the private Hermes internals the engine relies on, is i
 - A topic typed with `/compress <topic>` keeps the lines that match it the way user turns are kept. Hermes's own automatic focus hint is not used as a topic, because its everyday words matched so much of the log that user turns and failed results were cut instead ([section 6](docs/HOW-IT-WORKS.md#6-what-it-gives-up)).
 - The `[#N]` links help only if the agent calls `session_search`.
 - The prompt cache still resets after a compaction, as it does with stock Hermes.
-- A manual `/compress` sent from the Webapp or Desktop for a chat whose agent is loaded in the gateway is summarised by Hermes's stock compressor, with an LLM call, because Hermes hands that path only to engines that are not subclasses of its own compressor (`gateway/session_mutation_compress.py:210-212`). Automatic compaction, `/compress` typed in a messaging chat (Discord and the like, also when it is opened in the Webapp) and a `/compress` of a chat with no loaded agent use vcc ([BACKLOG item 27](docs/BACKLOG.md)).
+- A manual `/compress` sent from the Webapp or Desktop for a chat whose agent is loaded in the gateway is summarised by Hermes's stock compressor, with an LLM call, because Hermes hands that path only to engines that are not subclasses of its own compressor (`gateway/session_mutation_compress.py:210-212`, [Hermes issue #147875](https://github.com/NousResearch/hermes-agent/issues/147875)). Automatic compaction, `/compress` typed in a messaging chat (Discord and the like, also when it is opened in the Webapp) and a `/compress` of a chat with no loaded agent use vcc ([BACKLOG item 27](docs/BACKLOG.md)).
 
 [Section 6](docs/HOW-IT-WORKS.md#6-what-it-gives-up) covers each of these in detail, and [BACKLOG item 27](docs/BACKLOG.md) the last one.
 

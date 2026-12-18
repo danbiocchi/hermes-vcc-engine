@@ -2003,13 +2003,14 @@ def test_a_webapp_compress_of_a_cold_session_is_projected_by_vcc(no_llm):
     assert eng.get_status()["vcc_runs"] == 1 and no_llm == []
 
 
-def test_hermes_still_hands_a_webapp_compress_of_a_live_chat_to_its_stock_compressor():
-    """This pins Hermes's behaviour, not the plugin's. When the chat has a resident agent,
-    ``_plugin_engine`` (gateway/session_mutation_compress.py:212) treats every ``ContextCompressor``
-    subclass as the built-in compressor and returns None, so ``prepare_compress`` summarises with a
-    fresh stock ``ContextCompressor`` instead of the chat's vcc engine. The limitation is in README.md
-    (Limitations) and docs/BACKLOG.md (item 27). When this test fails, Hermes began to hand a manual
-    ``/compress`` to subclass engines, and both entries can go."""
+def test_which_engine_hermes_picks_for_a_webapp_compress_of_a_live_chat():
+    """This reads Hermes's behaviour, not the plugin's, and accepts both answers. When the chat has a
+    resident agent, ``_plugin_engine`` (gateway/session_mutation_compress.py:212) up to at least Hermes
+    v1.0.7 treats every ``ContextCompressor`` subclass as the built-in compressor and returns None, so
+    ``prepare_compress`` summarises with a fresh stock ``ContextCompressor`` instead of the chat's vcc
+    engine (Hermes issue #147875; the limitation in README.md, Limitations, and docs/BACKLOG.md item 27).
+    Once Hermes compares the exact class, it returns the chat's own engine, and ``_engine_compress`` is
+    what runs with it, which the test above already drives with a vcc engine."""
     from types import SimpleNamespace
 
     module = webapp_compress()
@@ -2022,7 +2023,8 @@ def test_hermes_still_hands_a_webapp_compress_of_a_live_chat_to_its_stock_compre
                     f"{'no ' + ', '.join(missing) if missing else 'other arguments'} (owner came with v0.23.3)")
     eng = make_engine()
     resident = SimpleNamespace(context_compressor=eng)
-    assert module._plugin_engine(None, None, {}, "m", {}, resident, "s", SimpleNamespace()) is None
+    picked = module._plugin_engine(None, None, {}, "m", {}, resident, "s", SimpleNamespace())
+    assert picked is None or picked is eng
 
 
 # ----------------------------------------------------------------------------- Hermes's automatic focus hint
@@ -2423,9 +2425,13 @@ def test_only_the_protected_head_goes_in_front_of_the_previous_summary(monkeypat
     second = rounds[1]
     assert [m["role"] for m in second["turns"][:3]] == ["user", "assistant", "tool"]
     assert chain.FIRST_REQUEST in second["turns"][0]["content"]
-    # From the third on, the rows in front of the summary's place are tail rows: tool flow, then a user turn.
-    for later in rounds[2:]:
-        assert later["turns"][0]["role"] == "assistant" and later["turns"][0].get("tool_calls")
+    # From the third on, whatever opens the window is newer than the previous summary: tool rounds Hermes
+    # carried in the tail (up to v1.0.6), or the user turn behind them (v1.0.7 folds those rounds into
+    # the summary, Hermes #121880). The engine counted none of it as older (asserted above).
+    for previous, later in zip(rounds[1:], rounds[2:]):
+        logged = [int(m.group(1)) for m in map(chain._SEQ.search, previous["lines"]) if m]
+        first = chain._SEQ.search(json.dumps(later["turns"][0]))
+        assert first and int(first.group(1)) > max(logged)
         assert any(m["role"] == "user" for m in later["turns"][:8])
     for before, after in zip(rounds, rounds[1:]):
         counts = chain._order_counts(after["lines"], before["lines"])

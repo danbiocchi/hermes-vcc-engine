@@ -933,10 +933,12 @@ path the Webapp takes), with `/vcc on` set, a `/compress` after two turns logged
 call dispatched` and Hermes's auxiliary compression call, and no `vcc:` line, so Hermes's stock
 compressor wrote the summary. `/vcc` itself worked in that chat (status, on and off, each logged by the
 plugin). The branch for a chat with no loaded agent was not tried live. Two tests:
-`tests/test_engine.py:test_hermes_still_hands_a_webapp_compress_of_a_live_chat_to_its_stock_compressor`
-calls `_plugin_engine` with a loaded agent that holds a vcc engine and asserts None, so it fails when
-Hermes changes the check; `test_a_webapp_compress_of_a_cold_session_is_projected_by_vcc` runs Hermes's
-`_engine_compress` with a vcc engine and asserts a projection with no model call.
+`tests/test_engine.py:test_which_engine_hermes_picks_for_a_webapp_compress_of_a_live_chat`
+calls `_plugin_engine` with a loaded agent that holds a vcc engine and accepts both answers: None (the
+stock compressor, up to at least Hermes v1.0.7) or that same vcc engine (once Hermes compares the exact
+class), so it passes before and after the fix;
+`test_a_webapp_compress_of_a_cold_session_is_projected_by_vcc` runs Hermes's `_engine_compress` with a
+vcc engine and asserts a projection with no model call.
 
 **Impact.** A `/compress` typed in a Webapp or Desktop chat right after a turn costs a summary call
 (on a local model, a long generation) and leaves Hermes's stock summary: no `[#N]` references and no
@@ -954,7 +956,9 @@ inherits unchanged. Nothing in `vcc/` works around it.
 **Upstream fix.** One line in `_plugin_engine`: treat only the built-in compressor as built in, by its
 exact class (`type(engine) is ContextCompressor`, as `agent/conversation_compression.py:1495` already
 does for the engine's database) or by the engine's `name` (`"compressor"` for the built-in,
-`agent/context_compressor.py:2018-2019`; `"vcc"` here).
+`agent/context_compressor.py:2018-2019`; `"vcc"` here). Reported as Hermes issue #147875, with a fix
+proposed in Hermes pull request #147884. Both checks (`:212` here and `:117` in the side note below)
+are the same in Hermes v1.0.7 and on Hermes `main` of 2026-12-18.
 
 **Side note: the cold branch does not end a subclass engine.** For a chat with no loaded agent,
 `_plugin_engine` builds the engine for this one `/compress` (`:213-240`) and binds it to a plugin
