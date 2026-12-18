@@ -569,8 +569,14 @@ def test_output_reservation_matches_the_stock_compressor(cc):
     assert eng.max_tokens is None  # a local server reserves nothing
     # like the stock compressor, the reservation is fixed by the first runtime, not by later switches
     gem = make_engine(config_context_length=1_048_576)
-    gem.update_model("gemini-3-pro", 1_048_576, "", "", "gemini")
+    # A native Gemini URL: Hermes v1.0.0 (commit 009e20cfc1) removed the bundled Google provider profile,
+    # so provider "gemini" with no URL reserves nothing; the URL rule is what is left
+    # (agent/agent_init.py:1754-1756).
+    native = "https://generativelanguage.googleapis.com/v1beta"
+    gem.update_model("gemini-3-pro", 1_048_576, native, "", "gemini")
     assert gem.max_tokens == 65_535
+    assert gem.max_tokens == _compressor_max_tokens(
+        SimpleNamespace(max_tokens=None, provider="gemini", base_url=native, model="gemini-3-pro"))
     gem.update_model(model="local/qwen", context_length=98_304, provider="custom")
     assert gem.max_tokens == 65_535
     explicit = make_engine()
@@ -625,16 +631,31 @@ def test_loads_through_hermes_user_plugin_dir(sandbox_home):
     assert type(eng).__mro__[1].__name__ == "ContextCompressor"
 
 
-def test_vcc_command_is_registered_with_hermes(sandbox_home, switch):
+def own_home_for_the_plugins_toggle(handler, monkeypatch, tmp_path):
+    """Hermes loads the plugin as its own package, so ``handler`` writes through a second copy of
+    vcc/toggle.py that the ``switch`` fixture does not patch. Point that copy at the ``switch`` folder,
+    so a ``/vcc on`` here never reaches the shared sandbox home that later tests' engines read. Fetch
+    the handler first: Hermes looks the plugin registry up per home."""
+    import sys
+
+    import toggle
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    assert sys.modules[handler.__module__].state_path() == toggle.state_path()
+
+
+def test_vcc_command_is_registered_with_hermes(sandbox_home, switch, monkeypatch, tmp_path):
     test_loads_through_hermes_user_plugin_dir(sandbox_home)
     from hermes_cli.plugins import get_plugin_command_handler, get_plugin_commands
 
     assert "vcc" in get_plugin_commands()
+    handler = get_plugin_command_handler("vcc")
+    own_home_for_the_plugins_toggle(handler, monkeypatch, tmp_path)
     # Hermes before v0.22.4 calls a plugin command with the argument text and nothing else.
-    assert ": ON (set with /vcc)" in get_plugin_command_handler("vcc")("on")
+    assert ": ON (set with /vcc)" in handler("on")
 
 
-def test_vcc_command_reaches_hermes_and_its_dispatcher(sandbox_home, switch):
+def test_vcc_command_reaches_hermes_and_its_dispatcher(sandbox_home, switch, monkeypatch, tmp_path):
     # The dispatcher module came with Hermes v0.22.4; older ones are covered by the test above.
     invoke_plugin_command = pytest.importorskip("hermes_cli.plugin_command_dispatch").invoke_plugin_command
     test_loads_through_hermes_user_plugin_dir(sandbox_home)
@@ -642,9 +663,68 @@ def test_vcc_command_reaches_hermes_and_its_dispatcher(sandbox_home, switch):
 
     assert "vcc" in get_plugin_commands()
     handler = get_plugin_command_handler("vcc")
+    own_home_for_the_plugins_toggle(handler, monkeypatch, tmp_path)
     text = invoke_plugin_command(handler, "on", source=None, session_id="s", session_key="k", platform="webui")
     assert ": ON (set with /vcc)" in text
     assert "Usage" not in invoke_plugin_command(handler, "", session_id="s")
+
+
+def test_vcc_command_through_the_webapp_dispatcher(sandbox_home, switch, monkeypatch, tmp_path):
+    """``/vcc`` as the Webapp, Desktop and TUI send it (Hermes v0.22.4 and later): a ``slash.exec`` or
+    ``command.dispatch`` to the gateway's session authority (gateway/session_controls.py:301-303, 553-559),
+    whose ``execute_command`` (gateway/session_commands.py:465) finds a plugin command in
+    ``_runner_command`` (:203-215) and runs it in ``_run_runner_command`` (:240-253) through
+    ``GatewayRunner._hm_run_plugin_handler`` (gateway/run_inbound_hooks.py:375-420), which ends in
+    ``invoke_plugin_command``. This test runs the lookup and then ``_hm_run_plugin_handler`` itself;
+    ``execute_command`` and ``_run_runner_command`` are not run. The local row is a chat of the Webapp's
+    own. The Discord row is the messaging path (``/vcc`` typed in Discord reaches the same handler,
+    gateway/run_inbound_hooks.py:370), not the Webapp: ``execute_command`` refuses a plugin command
+    for a messaging chat viewed in the Webapp (gateway/session_commands.py:509-511). The switch is one
+    per profile, so both rows set the same switch."""
+    import asyncio
+    import sys
+    from datetime import datetime
+
+    session_commands = pytest.importorskip("gateway.session_commands")
+    gateway_run = pytest.importorskip("gateway.run")
+    if not hasattr(session_commands, "_runner_command"):
+        pytest.skip("this Hermes's gateway has no session authority command dispatch (it came with v0.22.4)")
+    if not hasattr(gateway_run.GatewayRunner, "_hm_run_plugin_handler"):
+        pytest.skip("this Hermes's gateway has no _hm_run_plugin_handler")
+    from gateway.config import GatewayConfig, Platform
+    from gateway.platforms.base import MessageEvent
+    from gateway.session import SessionEntry, SessionSource
+    from hermes_cli.plugins import get_plugin_command_handler
+
+    import toggle
+
+    test_loads_through_hermes_user_plugin_dir(sandbox_home)
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})  # no quick commands in the way
+    assert session_commands._runner_command("vcc") == ("plugin", "vcc")
+
+    handler = get_plugin_command_handler("vcc")
+    plugin_toggle = sys.modules[handler.__module__]  # the plugin's own copy of vcc/toggle.py
+    # From here the plugin's copy writes the switch where the ``switch`` fixture reads it, not in the
+    # shared sandbox home that other tests' engines read.
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    assert plugin_toggle.state_path() == toggle.state_path()
+
+    def run(platform, chat_type, args):
+        source = SessionSource(platform=platform, chat_id="c1", user_id="u1", chat_type=chat_type)
+        now = datetime.now()
+        entry = SessionEntry(session_key="k1", session_id="s1", created_at=now, updated_at=now, origin=source,
+                             platform=source.platform, chat_type=source.chat_type)
+        runner = object.__new__(gateway_run.GatewayRunner)  # as Hermes's own gateway tests build it
+        runner.config = GatewayConfig()
+        runner.session_store = None
+        event = MessageEvent(text="/vcc " + args, source=source)
+        return asyncio.run(runner._hm_run_plugin_handler(handler, event, source, entry, args=args))
+
+    for platform, chat_type in ((Platform.LOCAL, "dm"), (Platform.DISCORD, "dm")):
+        assert ": ON (set with /vcc)" in run(platform, chat_type, "on")
+        assert toggle.hosted_override() is True
+        assert ": ON (from config)" in run(platform, chat_type, "default")
+        assert toggle.hosted_override() is None
 
 
 # ----------------------------------------------------------------------------- v0.2 fast anchors
@@ -974,16 +1054,17 @@ def test_prune_override_forwards_what_hermes_accepts(monkeypatch, cc):
                      {"current_tokens": 90_000, "cold_cache": False, "turn_start": 3}]
 
 
-def drive_turn_start_cold_prune(monkeypatch, eng):
-    """Hermes's own turn-start route to the prune, with the prompt cache reported as expired."""
+def cold_cache_stand_ins(monkeypatch, eng, route, missing):
+    """Hermes's cold-cache ``route`` from ``agent.turn_proactive_prune`` (a skip saying this Hermes has no
+    ``missing`` without it) and an agent with ``eng`` as its compressor, with the prompt cache reported
+    as expired."""
     from types import SimpleNamespace
 
     turn_proactive_prune = pytest.importorskip("agent.turn_proactive_prune")
-    if not hasattr(turn_proactive_prune, "turn_start_cold_prune"):
-        pytest.skip("this Hermes has no turn-start cold prune")
+    if not hasattr(turn_proactive_prune, route):
+        pytest.skip(f"this Hermes has no {missing}")
     import agent.prompt_cache_clock as clock
     import agent.turn_context as turn_context
-    from agent.turn_context_compaction import CompactionOutcome
 
     monkeypatch.setattr(clock, "prompt_cache_is_cold", lambda *a, **k: True)
     monkeypatch.setattr(turn_proactive_prune, "prompt_cache_is_cold", lambda *a, **k: True)
@@ -994,12 +1075,21 @@ def drive_turn_start_cold_prune(monkeypatch, eng):
     eng.last_prompt_tokens = 400_000
     agent = SimpleNamespace(context_compressor=eng, compression_enabled=True, session_id="s1", tools=[],
                             compression_checkpoint_required=False, _compression_feasibility_checked=True)
+    return getattr(turn_proactive_prune, route), agent
+
+
+def drive_turn_start_cold_prune(monkeypatch, eng):
+    """Hermes's own turn-start route to the prune, with the prompt cache reported as expired."""
+    turn_start_cold_prune, agent = cold_cache_stand_ins(monkeypatch, eng, "turn_start_cold_prune",
+                                                        "turn-start cold prune")
+    from agent.turn_context_compaction import CompactionOutcome
+
     messages = [{k: v for k, v in m.items() if k != "_row_id"} for m in bulky_history()]
     turn_start = len(messages)
     messages.append({"role": "user", "content": "next question"})
     out = CompactionOutcome(messages=messages, active_system_prompt="sys", conversation_history=None,
                             current_turn_user_idx=turn_start)
-    turn_proactive_prune.turn_start_cold_prune(agent, out, "t")
+    turn_start_cold_prune(agent, out, "t")
     return messages, out
 
 
@@ -1018,6 +1108,27 @@ def test_hermes_cold_cache_route_reaches_the_engine_when_asked_for(monkeypatch, 
     assert out.messages is not messages and len(out.messages) == len(messages)
     assert len(archive_files(pruned_dir)) >= 12
     assert out.messages[-1] == {"role": "user", "content": "next question"}
+
+
+@pytest.mark.parametrize("config", [None, COLD_ON])
+def test_hermes_idle_offload_route_prunes_only_when_asked_for(monkeypatch, pruned_dir, config):
+    """An ``offload`` claim (an idle chat whose cache is over) is answered by both idle owners, the
+    gateway's housekeeping (gateway/run_watchers.py, ``_compact_claimed_session``) and the TUI and
+    Desktop ticker (tui_gateway/session_reaper.py:675-690), with ``offload_cold_history``
+    (agent/turn_proactive_prune.py:90-102): the cold prune a return after expiry runs. A default engine
+    leaves the chat alone, the input list itself and no archive file; with
+    ``context.vcc.cold_cache_prune: true`` Hermes prunes it, which is the proof the route reaches the
+    engine at all."""
+    offload, agent = cold_cache_stand_ins(monkeypatch, prune_engine(config), "offload_cold_history", "idle offload")
+    messages = [{k: v for k, v in m.items() if k != "_row_id"} for m in bulky_history()]
+    before = json.dumps(messages)
+    out = offload(agent, messages, "s1")
+    if config is None:
+        assert out is messages and json.dumps(messages) == before
+        assert archive_files(pruned_dir) == []
+    else:
+        assert out is not messages and len(out) == len(messages)
+        assert len(archive_files(pruned_dir)) >= 12
 
 
 # ----------------------------------------------------------------------------- the idle compaction is held
@@ -1160,10 +1271,11 @@ def test_hermes_gateway_housekeeping_starts_no_idle_compaction_below_the_thresho
         runner.session_authority = None
         runner._agent_cache = {"k1": (chat, "sig")}
         runner._agent_cache_lock = threading.Lock()
-        started = []
+        started, later = [], set()
 
-        async def compress(source, entry, history, request, *, trigger=None):
-            started.append(trigger)
+        async def compress(source, entry, history, request, *, trigger=None, **_later):
+            started.append(trigger)  # Hermes v1.0.0 and later also pass session_agent= (gateway/run_watchers.py:225-226)
+            later.update(_later)
 
         runner._run_manual_compression = compress
 
@@ -1173,12 +1285,158 @@ def test_hermes_gateway_housekeeping_starts_no_idle_compaction_below_the_thresho
                 await asyncio.gather(*list(getattr(runner, "_background_tasks", ()) or ()), return_exceptions=True)
 
         asyncio.run(three_passes())
+        # Checked here, not in the stand-in: an error raised in there could end in Hermes's own handler.
+        assert later <= {"session_agent"}, f"Hermes passes more to /compress now: {sorted(later)}"
         return started, "k1" in runner._agent_cache, eng
 
     started, cached, eng = housekeeping(250_000, IDLE_OFF)
     assert started == [] and cached and eng.get_status()["vcc_idle_holds"] == 3  # asked on every pass, held each time
     assert housekeeping(250_000, IDLE_ON)[0] == ["cache_expiry"]   # the control: this is the path that compacts
     assert housekeeping(400_000, IDLE_OFF)[0] == ["cache_expiry"]
+
+
+@pytest.fixture()
+def tui_server(monkeypatch):
+    """Hermes's TUI and Desktop backend (``tui_gateway.server``), stubbed as Hermes's own
+    tests/tui_gateway/test_cache_expiry_compactor.py:10-20 stubs it: no client to emit to, no usage
+    report, no compute host, every transcript owned here, no queued prompt.
+
+    Importing the module (once per process) points ``sys.stdout`` at stderr, since its stdout is the
+    JSON-RPC pipe, and installs its crash-log excepthooks; all three are put back right after the
+    import. The import also starts its idle reaper, a daemon thread whose first scan is 300 s away and
+    which reads only the module's own ``_sessions`` (empty: the tests swap in their own with monkeypatch).
+    Under pytest the import starts no update check (hermes_cli/banner.py, ``_skip_background_prefetch``).
+    The bounded pool the ticker runs its jobs on (up to three daemon workers waiting on a queue) also
+    stays for the rest of the process, as in Hermes's own suite."""
+    import sys
+    import threading
+
+    if "tui_gateway.server" in sys.modules:
+        server = sys.modules["tui_gateway.server"]
+    else:
+        saved = sys.stdout, sys.excepthook, threading.excepthook
+        try:
+            server = pytest.importorskip("tui_gateway.server")
+        finally:
+            sys.stdout, sys.excepthook, threading.excepthook = saved
+    for name in ("_cache_expiry_tick", "_compact_then_close", "_cache_expiry_in_flight"):
+        if not hasattr(server, name):
+            pytest.skip(f"this Hermes's TUI backend has no cache-edge owner ({name})")
+    monkeypatch.setattr(server, "_emit", lambda *a, **k: None)
+    monkeypatch.setattr(server, "_get_usage", lambda agent: {})
+    monkeypatch.setattr(server, "_session_uses_compute_host", lambda session: False)
+    monkeypatch.setattr(server, "_require_transcript_owner", lambda session: None)
+    monkeypatch.setattr(server, "_drain_queued_prompt", lambda *a, **k: False)
+    # The pool's bookkeeping, fresh for each test, so one test's session ids never meet another's.
+    monkeypatch.setattr(server, "_cache_expiry_in_flight", set())
+    monkeypatch.setattr(server, "_cache_expiry_releasing", set())
+    monkeypatch.setattr(server, "_cache_expiry_after", {})
+    return server
+
+
+def tui_session(pcl, tokens, config):
+    """``idle_chat`` as the TUI backend holds it: the session dict of Hermes's own test
+    (tests/tui_gateway/test_cache_expiry_compactor.py:47-51), and on the agent the one method the job
+    calls, ``_compress_context``, which records its keywords and keeps the first and last message."""
+    import threading
+
+    chat, warmer, eng = idle_chat(pcl, tokens, config)
+    chat.calls = []
+
+    def compress_context(messages, system_message, **kwargs):
+        chat.calls.append(kwargs)
+        return [messages[0], messages[-1]], "prompt"
+
+    chat._compress_context = compress_context
+    session = {"agent": chat, "history_lock": threading.Lock(), "history": list(IDLE_HISTORY),
+               "history_version": 3, "running": False, "session_key": "s1", "cwd": "."}
+    return session, chat, eng
+
+
+def no_failed_tui_jobs(caplog):
+    """A job's exception is caught and logged by the pool (tui_gateway/session_reaper.py:724-730), so a
+    compaction that broke half way would otherwise look like one that never started."""
+    return [r.getMessage() for r in caplog.records if "cache-expiry compaction failed" in r.getMessage()] == []
+
+
+@pytest.mark.parametrize("tokens, config, compacted", [
+    (250_000, IDLE_OFF, False),  # the default: held
+    (250_000, IDLE_ON, True),    # the opt-in: Hermes's behaviour
+    (400_000, IDLE_OFF, True),   # at the threshold the next message compacts anyway: passes
+])
+def test_hermes_tui_and_desktop_ticker_compacts_an_idle_chat_only_when_vcc_lets_it(
+        idle_gate, tui_server, monkeypatch, caplog, tokens, config, compacted):
+    """The TUI and Desktop owner of the idle compaction: a daemon ticker claims each idle chat's cache
+    edge (``_cache_expiry_candidates``, tui_gateway/session_reaper.py:653-672) and runs the claimed action
+    on a bounded pool (``_cache_expiry_tick``, :739-747; ``_compact_before_cache_expiry``, :693-721), which
+    ends in Hermes's manual-compress core with the ``cache_expiry`` trigger. With the hold a chat at
+    250,000 of 400,000 tokens is not summarised and its history is not touched. Hermes may claim
+    ``offload`` there instead (the cache is over); a default engine prunes nothing, so the history stays
+    equal either way. The two other rows are the controls: the same ticker compacts once."""
+    session, chat, eng = tui_session(idle_gate, tokens, config)
+    before = copy.deepcopy(session["history"])
+    monkeypatch.setattr(tui_server, "_sessions", {"s": session})
+    for job in tui_server._cache_expiry_tick():
+        job.result(timeout=30)
+    assert no_failed_tui_jobs(caplog)
+    if compacted:
+        assert [c.get("trigger") for c in chat.calls] == ["cache_expiry"]
+        assert session["history"] == [before[0], before[-1]] and session["history_version"] == 4
+    else:
+        assert chat.calls == [] and session["history"] == before
+        assert eng.get_status()["vcc_idle_holds"] >= 1
+    assert session["running"] is False  # the job's busy claim is released either way
+
+
+@pytest.mark.parametrize("config, compacted", [(IDLE_OFF, False), (IDLE_ON, True)])
+def test_hermes_tui_and_desktop_release_of_an_idle_chat_compacts_only_when_vcc_lets_it(
+        idle_gate, tui_server, monkeypatch, caplog, config, compacted):
+    """The reapers' release (``_compact_then_close``, tui_gateway/session_reaper.py:756-808): a chat
+    closed for idleness whose cache edge is due at release is compacted first, then closed. Held at
+    250,000 of 400,000 tokens: no compaction (no job, or an offload that changes nothing) and the history
+    is untouched. With the opt-in: one compaction with the ``cache_expiry`` trigger, then the close."""
+    closed = []
+    monkeypatch.setattr(tui_server, "_close_session_by_id", lambda sid, **kw: closed.append(sid) or True)
+    monkeypatch.setattr(tui_server, "_session_is_reapable", lambda sid, session: True)
+    session, chat, eng = tui_session(idle_gate, 250_000, config)
+    before = copy.deepcopy(session["history"])
+    monkeypatch.setattr(tui_server, "_sessions", {"s": session})
+    job = tui_server._compact_then_close("s", session, end_reason="idle_timeout")
+    if job is not None:
+        job.result(timeout=30)
+    assert no_failed_tui_jobs(caplog)
+    if compacted:
+        assert job is not None and closed == ["s"]
+        assert [c.get("trigger") for c in chat.calls] == ["cache_expiry"] and len(session["history"]) == 2
+    else:
+        assert chat.calls == [] and session["history"] == before
+        assert eng.get_status()["vcc_idle_holds"] >= 1
+
+
+def test_vcc_command_through_the_tui_and_desktop_backend(sandbox_home, switch, tui_server, monkeypatch, tmp_path):
+    """The TUI and dashboard path of a plugin command (``_run_plugin_command``,
+    tui_gateway/methods_tools_plugin_commands.py:18-41): the same handler, called with that backend's
+    session context, for a chat and with no chat at all."""
+    import sys
+
+    from hermes_cli.plugins import get_plugin_command_handler
+
+    import toggle
+
+    if not hasattr(tui_server, "_run_plugin_command"):
+        pytest.skip("this Hermes's TUI backend has no _run_plugin_command")
+    test_loads_through_hermes_user_plugin_dir(sandbox_home)
+    handler = get_plugin_command_handler("vcc")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))  # the plugin's copy writes where the switch fixture reads
+    assert sys.modules[handler.__module__].state_path() == toggle.state_path()
+    from types import SimpleNamespace
+
+    session = {"agent": SimpleNamespace(session_id="s1"), "session_key": "s1", "cwd": "."}
+    assert ": ON (set with /vcc)" in tui_server._run_plugin_command(handler, "on", session, "s")
+    assert toggle.hosted_override() is True
+    assert ": ON (from config)" in tui_server._run_plugin_command(handler, "default", None)
+    assert toggle.hosted_override() is None
+    assert "Local models always use vcc." in tui_server._run_plugin_command(handler, "status", None)
 
 
 def test_the_idle_compaction_measurement_on_hermes_own_gateway_path():
@@ -1710,6 +1968,61 @@ def test_a_whole_benchmark_run_hashes_the_same_twice_and_writes_nothing_to_the_p
         assert all(os.listdir(os.path.join(home, "cache", "pruned")) for home in homes)
         assert unprotected[0] != unprotected[1]
     assert no_llm == []
+
+
+# ----------------------------------------------------------------------------- the Webapp's manual /compress
+
+def webapp_compress():
+    """Hermes's ``session.mutate`` compress for a local session (Hermes v0.23.0 and later), or a skip."""
+    module = pytest.importorskip("gateway.session_mutation_compress")
+    if not all(hasattr(module, name) for name in ("_engine_compress", "_plugin_engine")):
+        pytest.skip("this Hermes's gateway has no plugin-engine /compress for local sessions (it came with v0.23.0)")
+    return module
+
+
+def test_a_webapp_compress_of_a_cold_session_is_projected_by_vcc(no_llm):
+    """The Webapp, Desktop and TUI send a manual ``/compress`` as ``session.mutate`` with ``operation:
+    compress`` (gateway/session_messaging_compress.py:3-6). A local session goes to ``prepare_compress``
+    (gateway/session_mutations.py:358-367); without a resident agent Hermes selects and binds the
+    configured plugin engine (``_plugin_engine``, gateway/session_mutation_compress.py:213-240) and
+    compresses once with it (``_engine_compress``, :153-169). This test runs ``_engine_compress`` only,
+    with a vcc engine: it projects, one summary message, no model call. The cold branch itself (the
+    selection, ``update_model``, ``bind_session_state``) is not run here; only a live ``/compress`` of a
+    chat with no loaded agent (after a gateway restart) can prove it, and that has not been run yet
+    (docs/BACKLOG.md item 27). ``## Detailed Session Log`` alone would not tell vcc
+    from stock (Hermes's lean summary has that heading too); ``vcc_runs`` and ``no_llm`` do."""
+    module = webapp_compress()
+    from agent.conversation_compression_manual import CompressRequest
+
+    eng = make_engine()
+    eng.update_model(model="local/qwen", context_length=98_304, base_url="http://127.0.0.1:8080/v1")
+    head = [*fix_the_build(), *long_session(30, output_chars=800)]
+    out = module._engine_compress(eng, head, [], head, CompressRequest(), "")
+    assert out is not None and len(out) < len(head)
+    assert "## Detailed Session Log" in summary_of(eng, out)
+    assert eng.get_status()["vcc_runs"] == 1 and no_llm == []
+
+
+def test_hermes_still_hands_a_webapp_compress_of_a_live_chat_to_its_stock_compressor():
+    """This pins Hermes's behaviour, not the plugin's. When the chat has a resident agent,
+    ``_plugin_engine`` (gateway/session_mutation_compress.py:212) treats every ``ContextCompressor``
+    subclass as the built-in compressor and returns None, so ``prepare_compress`` summarises with a
+    fresh stock ``ContextCompressor`` instead of the chat's vcc engine. The limitation is in README.md
+    (Limitations) and docs/BACKLOG.md (item 27). When this test fails, Hermes began to hand a manual
+    ``/compress`` to subclass engines, and both entries can go."""
+    from types import SimpleNamespace
+
+    module = webapp_compress()
+    # The arguments of v0.23.3 and later; v0.23.0 to v0.23.2 take no ``owner``.
+    expected = ("authority", "policy", "config", "model", "runtime", "resident", "target", "owner")
+    params = tuple(inspect.signature(module._plugin_engine).parameters)
+    if params != expected:
+        missing = [name for name in expected if name not in params]
+        pytest.skip(f"this Hermes's _plugin_engine takes ({', '.join(params)}): "
+                    f"{'no ' + ', '.join(missing) if missing else 'other arguments'} (owner came with v0.23.3)")
+    eng = make_engine()
+    resident = SimpleNamespace(context_compressor=eng)
+    assert module._plugin_engine(None, None, {}, "m", {}, resident, "s", SimpleNamespace()) is None
 
 
 # ----------------------------------------------------------------------------- Hermes's automatic focus hint

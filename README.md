@@ -22,11 +22,11 @@ hermes plugins install danbiocchi/hermes-vcc-engine --enable
 hermes config set context.engine vcc
 ```
 
-Restart Hermes (CLI, gateway or web UI). Each compaction now logs `vcc: projected N turns into M chars in X ms (no LLM call)`.
+Restart Hermes: on Hermes v1.0.6 that is the gateway, where every session runs (the CLI, the TUI, the Webapp, Desktop and messaging); on an older Hermes, the CLI or the gateway you use. Each compaction now logs `vcc: projected N turns into M chars in X ms (no LLM call)`.
 
 To go back, run `hermes config set context.engine compressor`.
 
-It needs Hermes `0.21.7` or newer and has no dependencies. The tests pass on `v0.21.7`, `v0.22.2`, `v0.22.4`, `v0.22.5` and every release from `v0.23.0` to `v0.23.6`. On an older Hermes, the tests for things it does not have are skipped.
+It needs Hermes `0.21.7` or newer and has no dependencies. The tests pass on `v0.21.7`, `v0.22.2`, `v0.22.4`, `v0.22.5`, every release from `v0.23.0` to `v0.23.6` and every release from `v1.0.0` to `v1.0.6`. On an older Hermes, the tests for things it does not have are skipped.
 
 ## Is it for you?
 
@@ -124,7 +124,7 @@ You can also switch hosted models from any chat with `/vcc on`, `/vcc off` and `
 
 Hermes v0.23.3 and later shorten old tool results between compactions by themselves, once the prompt cache has expired. With vcc that happens only if you set `cold_cache_prune: true`, or `compression.proactive_prune_tokens` for Hermes's token-triggered prune.
 
-Hermes v0.23.3 and later also compact a chat while it sits idle, from half of the compaction threshold on: with `compression.threshold_tokens: 400000`, from 200,000 tokens. Hermes has no setting for it. With vcc that happens only if you set `idle_compaction: true`. By default an idle chat is left as it is until it reaches the threshold you configured, measured as Hermes's own next-turn trigger measures it: the last prompt plus the last reply. Measured on Hermes's own gateway path with a generated chat at 250,000 tokens: 78 of 134 rows rewritten before, none now. The hold recognises Hermes's idle check by name, so it can stop working after a Hermes update; the engine status (`vcc_idle_compaction`) and the tests say so when it does. The keep-alive requests Hermes sends to an idle chat are not affected.
+Hermes v0.23.3 and later also compact a chat while it sits idle, from half of the compaction threshold on: with `compression.threshold_tokens: 400000`, from 200,000 tokens. Hermes has no setting for it. With vcc that happens only if you set `idle_compaction: true`. By default an idle chat is left as it is until it reaches the threshold you configured, measured as Hermes's own next-turn trigger measures it: the last prompt plus the last reply. Measured on Hermes's own gateway path with a generated chat at 250,000 tokens: 78 of 134 rows rewritten before, none now. The hold recognises Hermes's idle check by name, so it can stop working after a Hermes update; the engine status (`vcc_idle_compaction`) and the tests say so when it does. The keep-alive requests Hermes sends to an idle chat are not affected. `compression.idle_compact_after_seconds` is Hermes's own opt-in idle compaction (off by default) and is not held: setting it asks for it.
 
 Ranges, how the budget is computed, what counts as a local model, the prune settings, the idle compaction and its limit, and the `/vcc` details are in [section 8](docs/HOW-IT-WORKS.md#8-configuration).
 
@@ -149,15 +149,16 @@ The full list, including the private Hermes internals the engine relies on, is i
 - A topic typed with `/compress <topic>` keeps the lines that match it the way user turns are kept. Hermes's own automatic focus hint is not used as a topic, because its everyday words matched so much of the log that user turns and failed results were cut instead ([section 6](docs/HOW-IT-WORKS.md#6-what-it-gives-up)).
 - The `[#N]` links help only if the agent calls `session_search`.
 - The prompt cache still resets after a compaction, as it does with stock Hermes.
+- A manual `/compress` sent from the Webapp or Desktop for a chat whose agent is loaded in the gateway is summarised by Hermes's stock compressor, with an LLM call, because Hermes hands that path only to engines that are not subclasses of its own compressor (`gateway/session_mutation_compress.py:210-212`). Automatic compaction, `/compress` typed in a messaging chat (Discord and the like, also when it is opened in the Webapp) and a `/compress` of a chat with no loaded agent use vcc ([BACKLOG item 27](docs/BACKLOG.md)).
 
-[Section 6](docs/HOW-IT-WORKS.md#6-what-it-gives-up) covers each of these in detail.
+[Section 6](docs/HOW-IT-WORKS.md#6-what-it-gives-up) covers each of these in detail, and [BACKLOG item 27](docs/BACKLOG.md) the last one.
 
 ## Benchmarks and development
 
 ```bash
 git clone https://github.com/danbiocchi/hermes-vcc-engine && cd hermes-vcc-engine
 uv venv --python 3.14 && uv pip install pytest
-.venv/bin/python -m pytest tests -q          # 537 tests; CI runs Python 3.11 to 3.14
+.venv/bin/python -m pytest tests -q          # 549 tests; CI runs Python 3.11 to 3.14
 
 PY=$(ls -d ~/.hermes/tools/python-*/bin/python3 | head -1)
 $PY -I bench/proofs.py --synthetic           # the log and the lists against the stored rows, with planted errors; CPU only

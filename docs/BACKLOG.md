@@ -6,12 +6,13 @@ nobody has to take it on faith. Items 1 to 5 come from a public code review of 0
 to that commit and to Hermes `v0.22.2`. Items 11 to 16 came up when Hermes was updated from v0.23.1
 to v0.23.6 (`a6d60eda2a`); their line numbers refer to that Hermes commit. Item 17 came from
 replaying the budget fit on real compaction windows. Items 18 to 20 are what is left of the work on
-second and later compactions (`docs/CHANGELOG.md`, Unreleased). Item 21 came from replaying the
+second and later compactions (`docs/CHANGELOG.md`, 0.5.0). Item 21 came from replaying the
 budget fit on compactions in a row. Item 22 came from reading Hermes's result shapes for background
 processes against what the summary said about them. Items 23 and 24 were found by the section checks
 of `bench/proofs.py`, which compare each list entry with the stored rows. Item 25 is the price of the
-budget fit's order in the release after 0.4.5, measured in review. Item 26 came from the review of
-that release's second compaction against Hermes's own task snapshot.
+budget fit's order in 0.5.0, measured in review. Item 26 came from the review of
+that release's second compaction against Hermes's own task snapshot. Item 27 came from the review of
+0.5.0 on Hermes v1.0.6 (`bfc3c81caa`); its line numbers refer to that Hermes commit.
 
 | # | Item | Kind | Priority | Status |
 |---|---|---|---|---|
@@ -25,22 +26,23 @@ that release's second compaction against Hermes's own task snapshot.
 | 8 | Web, browser and MCP results are classified by Hermes's envelope, not their content | bug | high | fixed in 0.4.2 |
 | 9 | The budget fit overshoots by its own "lines omitted" note | bug | medium | fixed in 0.4.2 |
 | 10 | JSON results without an `output` string get no excerpt | gap | medium | tested, not kept |
-| 11 | Hermes's cold-cache prune runs through the engine with no setting | bug | high | fixed in the release after 0.4.5 |
-| 12 | Hermes's reworded terminal stub is not read, so a stubbed failure reads as ok | bug | high | fixed in the release after 0.4.5 |
-| 13 | Hermes compacts an idle chat at half the configured threshold | behaviour change (Hermes-wide) | high | held by the engine in the release after 0.4.5; open: a Hermes setting, which is the clean fix |
+| 11 | Hermes's cold-cache prune runs through the engine with no setting | bug | high | fixed in 0.5.0 |
+| 12 | Hermes's reworded terminal stub is not read, so a stubbed failure reads as ok | bug | high | fixed in 0.5.0 |
+| 13 | Hermes compacts an idle chat at half the configured threshold | behaviour change (Hermes-wide) | high | held by the engine in 0.5.0; open: a Hermes setting, which is the clean fix |
 | 14 | A result Hermes replaced with a duplicate note is logged as `ok` | bug | low on Hermes v0.23.3+ | open |
 | 15 | Runtime rows in the user role can become the Goal | gap | low | open |
 | 16 | `bench/proofs.py` opens the database through a Hermes class that is going away | maintenance | low until Hermes v0.27.0 | open |
-| 17 | Focus words mark so much of the log that user turns and failed results are cut | bug | high | fixed for Hermes's automatic hint in the release after 0.4.5; open for typed topics |
+| 17 | Focus words mark so much of the log that user turns and failed results are cut | bug | high | fixed for Hermes's automatic hint in 0.5.0; open for typed topics |
 | 18 | A command whose outcome changes in every compaction grows past four outcome groups | decision | low | open: the cap exists behind a switch that is off, the owner decides |
 | 19 | The request Hermes restates at each compaction is logged again each time | bug | medium | open |
 | 20 | After a restart, the second compaction keeps the old Goal and order | gap | low | open |
-| 21 | The last step of the budget fit cut through headings and entries | bug | high | fixed in the release after 0.4.5; what is left is listed |
-| 22 | A command started in the background was listed as succeeded | bug | high for sessions that use background commands | fixed in the release after 0.4.5; what is left is listed |
+| 21 | The last step of the budget fit cut through headings and entries | bug | high | fixed in 0.5.0; what is left is listed |
+| 22 | A command started in the background was listed as succeeded | bug | high for sessions that use background commands | fixed in 0.5.0; what is left is listed |
 | 23 | Two long commands that are printed alike are listed as one, and one can mark the other as fixed | bug | low: 6 of 1,070 command entries on the frozen windows | open |
 | 24 | A path with a Unicode line separator breaks its Relevant Files entry at the next compaction | bug | low: not seen in real data | open |
-| 25 | What the release after 0.4.5 trades: fewer list entries under pressure, so that no user line or failed result is lost on the same input; what chains still lose | decision | medium | open: the owner reviews it |
+| 25 | What 0.5.0 trades: fewer list entries under pressure, so that no user line or failed result is lost on the same input; what chains still lose | decision | medium | open: the owner reviews it |
 | 26 | At the second compaction Hermes's own task snapshot names the session's first request | Hermes behaviour | low | handled in the engine; a test says when Hermes changes it |
+| 27 | A `/compress` from the Webapp or Desktop for a chat whose agent is loaded gets Hermes's stock summary | Hermes behaviour | medium for Webapp and Desktop users | open: needs a one-line Hermes fix; a test says when Hermes changes it |
 
 Items 1 to 6, 8 and 9 are fixed in 0.4.2 (see `docs/CHANGELOG.md`). Their sections below describe the
 problem as it was in 0.4.1 and are kept as the record of how each one was confirmed.
@@ -350,7 +352,7 @@ the stub with Hermes's code, so the next rewording fails a test.
 
 ## 13. Hermes compacts an idle chat at half the configured threshold
 
-**Held by the engine since the release after 0.4.5. Still open: a Hermes setting, which is the clean
+**Held by the engine since 0.5.0. Still open: a Hermes setting, which is the clean
 fix, because the hold depends on a function name inside Hermes.**
 
 **What Hermes does.** Hermes v0.23.3 and later have a prompt-cache lifecycle
@@ -371,6 +373,9 @@ vcc compaction. The engine's `should_compress` is never asked.
 documentation says there is nothing to configure. `compression.enabled: false` stops it, and every
 other automatic compaction with it. `prompt_caching.cache_ttl: off` stops it by turning prompt
 caching off. `compression.idle_compact_after_seconds` is a different trigger and is off by default.
+Whoever sets it asks for it: since Hermes v0.23.5 the gateway also runs it in the background on an idle
+chat (`gateway/run_watchers.py`, `_compact_idle_session`, through the same pipeline as `/compress`), and
+the engine does not hold that one.
 
 **Why it matters here.** With `compression.threshold_tokens: 400000`, an idle chat is compacted from
 200,000 tokens, earlier than the configured trigger, without anyone asking. It runs through
@@ -434,7 +439,7 @@ never calls it.
   or moves `_compressor_blocked`, or reads the cooldown through a helper, the hold does nothing and
   Hermes compacts as before. The engine checks the gate once per process by running it on a probe,
   warns once and reports `NOT held (Hermes changed its idle gate)` in its status; the tests drive
-  the real claim, the gateway pass and the whole measurement, and 18 of the 27 fail without the
+  the real claim, the gateway pass and the whole measurement, and 20 of the 35 fail without the
   override. That makes a change visible. It does not make the hold an interface.
 - The clean fix is a Hermes setting for the cache-edge compaction (a key next to
   `compression.idle_compact_after_seconds`, or a gate that asks the engine's `should_compress`). With
@@ -442,7 +447,17 @@ never calls it.
 - The keep-alive requests are not held and cannot be from an engine: they are sent by Hermes's
   controller on any priced route, up to three per user message while the chat is idle, more during a
   long tool call. Whoever does not want them has no setting for that either.
-- No test drives the TUI and Desktop owner, and nothing was run against a real provider.
+- Since 0.5.0, tests on Hermes v1.0.6 drive the TUI and Desktop owner as well
+  (`tests/test_engine.py:test_hermes_tui_and_desktop_ticker_compacts_an_idle_chat_only_when_vcc_lets_it`
+  and `..._release_of_an_idle_chat_...`): its ticker and its release of an idle chat, with Hermes's own
+  claim, job pool and manual-compress core (`tui_gateway/session_reaper.py`) and only the client
+  callbacks stubbed. A held chat is not compacted and its history is unchanged; with the option on,
+  and at the threshold, it is compacted once; both held rows fail with the override taken out. The
+  agent's summary call is a stand-in there, and nothing was run against a real provider. These are
+  not the Webapp's chats: those are gateway sessions, whose idle compaction is the gateway's
+  housekeeping (`test_hermes_gateway_housekeeping_starts_no_idle_compaction_below_the_threshold`);
+  `tui_gateway`'s owner serves the chats a `tui_gateway` backend holds itself, such as the dashboard's
+  chat (on Hermes v1.0.6 `hermes --tui` attaches to the gateway, `tui_gateway/AGENTS.md:10-21`).
 
 ## 14. A result Hermes replaced with a duplicate note is logged as `ok`
 
@@ -488,7 +503,7 @@ projector as a typed topic. `_focus_terms` takes the first 12 words of four or m
 filter, and a log line that contains any of them, as a substring, is marked keep like a user turn or
 a failed result. 60 of the 72 windows get the hint. With it as a topic, 0.4.5 as it ran (`bench/proofs.py
 --windows`) has 271 of 922 user lines and 128 of 357 failed results whole. On the
-projector of the release after 0.4.5 (so that only the focus differs), 799 of 922 user lines and 224
+projector of 0.5.0 (so that only the focus differs), 799 of 922 user lines and 224
 of 354 failed-result lines reach the summary whole, and 22 windows have one of them shortened or
 dropped. No test and no
 benchmark case used a focus of this shape, so nothing showed it.
@@ -634,7 +649,7 @@ form for their heading and 907 were gone with no count, what the caps of Blocked
 Commands Run, Errors & Fixes and Error Names Seen left out included. Item 9 measured 0 of 22 for windows taken
 alone, which still holds.
 
-**Fix (the release after 0.4.5).** The fit leaves out whole entries, oldest first, only as many as
+**Fix (0.5.0).** The fit leaves out whole entries, oldest first, only as many as
 the overflow needs, and each section states how many. The count is carried through the next merge.
 A heading that had entries always stays. A last resort remains for a budget that the fixed parts
 alone are over; it leaves out whole sections and keeps the log heading and its first line. After:
@@ -693,7 +708,7 @@ listed with their real outcome (the two that exited 0) and none of the 3 failure
 the 21 frozen benchmark sessions (900 terminal results), all 4 commands started in the background
 were listed as `succeeded (exit 0)`; 2 of those 4 calls carry no `background` argument.
 
-**Fix (the release after 0.4.5).** A start is recognised by its result and reads `started in the
+**Fix (0.5.0).** A start is recognised by its result and reads `started in the
 background`; it is no success and fixes nothing, and starts in a row collapse (`(2 times)`). A
 process result in the same compaction that reports the exit puts the plain outcome in the place of
 the start (`failed (exit 1)`, `succeeded (exit 0)`, `killed`). A failure is filed in Blocked under
@@ -734,8 +749,8 @@ on those windows, which `bench/focus.py --before` checks.
   stub would identify the starts that carry the flag (2 of the 4 in the frozen sessions). Not done:
   the flag is also on a start that failed, and the stub of that one has to be checked first.
 - **The longer text takes room.** A poll's output is not quoted, as in 0.4.5; the session id of a
-  process call and the background wording still take room. With the budget fit of the release after
-  0.4.5 that room comes out of plain log lines and list entries, not out of user lines or failed
+  process call and the background wording still take room. With the budget fit of 0.5.0 that room
+  comes out of plain log lines and list entries, not out of user lines or failed
   results: a sweep of 37 generated sessions from 4,000 to 24,000 chars in steps of 100 with three
   kinds of focus (22,311 projections with a session id and as many without; a scratch script) drops
   no user line or failed result that 0.4.5 printed and shortens none it printed whole, and neither
@@ -765,7 +780,7 @@ Counted with `bench/proofs.py`, which compares the full text of the commands (co
 21 frozen benchmark sessions at two sizes: 2 of 392 command entries stand for several commands, and
 2 of 9 fix entries cite a success of another command that is printed alike. On the 72 frozen
 windows: 6 of 1,070 command entries and 2 of 73 fix entries. (The counts are smaller than in the
-first count, 2 of 475, 3 of 14, 7 of 1,143 and 2 of 83, because the fit of the release after 0.4.5
+first count, 2 of 475, 3 of 14, 7 of 1,143 and 2 of 83, because the fit of 0.5.0
 leaves more entries out under pressure; it does not change how calls are named.)
 
 **Not fixed.** The fix changes the summary text, so it needs its own before and after and a look
@@ -796,7 +811,7 @@ U+2028, `name.py`, written once, the second summary lists `- /home/u/p/odd`.
 text for paths of this kind only and needs a test over both orders: a summary written before the
 fix and merged after it.
 
-## 25. What the release after 0.4.5 trades, for the owner to review
+## 25. What 0.5.0 trades, for the owner to review
 
 Review asked that no user line or failed result that 0.4.5 printed be lost, in one projection and in
 a chain of compactions. With the same input at the same budget the release meets that on every
@@ -890,3 +905,64 @@ writes anyway. `tests/test_engine.py:test_hermes_still_names_the_first_request_w
 runs stock Hermes on that session and fails when its snapshot stops naming the first request. Nothing
 in vcc breaks then: the engine still hands Hermes only the newer turns. The narrower grounding can
 then be dropped, once the other tests still pass without it.
+
+## 27. A `/compress` from the Webapp or Desktop for a chat whose agent is loaded gets Hermes's stock summary
+
+**What.** The Webapp and Desktop send a manual `/compress` as `session.mutate` with `operation:
+compress`. For a chat of the Webapp's own (a local session) the gateway runs `prepare_compress`
+(`gateway/session_mutations.py:358-367`), which takes the chat's agent from the gateway's cache when it
+is loaded (`gateway/session_mutation_compress.py:84-85`). With that agent there, `_plugin_engine`
+returns None for every engine that is an instance of `ContextCompressor` (`:210-212`), and Hermes
+builds a fresh stock `ContextCompressor` and summarises with the LLM (`:102-114`). `VccEngine` is a
+subclass of `ContextCompressor`, so that `/compress` gets Hermes's stock summary, with a model call,
+not the projection. The same check is in Hermes v0.23.0 (`_plugin_engine`, from line 165 of the same
+file): it is not new in v1.0, only reached more often, because a Webapp chat's agent now lives in the
+gateway.
+
+These still use vcc: every automatic compaction; `/compress` typed in a messaging chat (Discord and
+the like), also when that chat is opened in the Webapp, which goes to the chat's own compression
+pipeline (`gateway/session_mutations.py:282-286`, `gateway/session_messaging_compress.py:65-164`)
+and a temporary agent whose init selects the plugin engine; and a `/compress` of a chat with no loaded
+agent (after a gateway restart, after the cache let the agent go, or right after a committed
+`/compress`, which ends it: `gateway/session_mutations.py:513-514`), which selects the configured
+engine (`gateway/session_mutation_compress.py:215-216`) and compresses with it (`:153-169`).
+
+**How confirmed.** Read in Hermes's source twice, independently (the 0.5.0 build and its review), with
+the same result. Seen live on Hermes v1.0.6: in a chat attached to the gateway (a local session, the
+path the Webapp takes), with `/vcc on` set, a `/compress` after two turns logged `Compression summary
+call dispatched` and Hermes's auxiliary compression call, and no `vcc:` line, so Hermes's stock
+compressor wrote the summary. `/vcc` itself worked in that chat (status, on and off, each logged by the
+plugin). The branch for a chat with no loaded agent was not tried live. Two tests:
+`tests/test_engine.py:test_hermes_still_hands_a_webapp_compress_of_a_live_chat_to_its_stock_compressor`
+calls `_plugin_engine` with a loaded agent that holds a vcc engine and asserts None, so it fails when
+Hermes changes the check; `test_a_webapp_compress_of_a_cold_session_is_projected_by_vcc` runs Hermes's
+`_engine_compress` with a vcc engine and asserts a projection with no model call.
+
+**Impact.** A `/compress` typed in a Webapp or Desktop chat right after a turn costs a summary call
+(on a local model, a long generation) and leaves Hermes's stock summary: no `[#N]` references and no
+log quoted from the rows. The next automatic compaction of the chat is vcc's again and merges
+that summary as it merges any summary that is not its own (bounded,
+`tests/test_projector.py:test_merge_with_llm_summary_keeps_it_bounded`). README.md lists it under
+Limitations.
+
+**Why the plugin cannot fix it cleanly.** The check runs in Hermes's gateway before any engine method
+is called; the engine is asked nothing. Getting past it would mean patching Hermes's function at load
+time, or not subclassing `ContextCompressor`. The plugin never patches Hermes, and the subclass is what
+gives it Hermes's own `compress()`: the window, the tail, the post-processing and every other step it
+inherits unchanged. Nothing in `vcc/` works around it.
+
+**Upstream fix.** One line in `_plugin_engine`: treat only the built-in compressor as built in, by its
+exact class (`type(engine) is ContextCompressor`, as `agent/conversation_compression.py:1495` already
+does for the engine's database) or by the engine's `name` (`"compressor"` for the built-in,
+`agent/context_compressor.py:2018-2019`; `"vcc"` here).
+
+**Side note: the cold branch does not end a subclass engine.** For a chat with no loaded agent,
+`_plugin_engine` builds the engine for this one `/compress` (`:213-240`) and binds it to a plugin
+database that Hermes opens for every engine that is not exactly `ContextCompressor`
+(`agent/conversation_compression.py:1488-1503`). The cleanup for such a one-off engine, `_end_engine`
+(`gateway/session_mutation_compress.py:172-179`: `on_session_end`, then closing that database), runs
+after the `/compress` only when `owner.owned` is true (`:121`, `:264`), and `owned` is set with
+`not isinstance(compressor, ContextCompressor)` (`:117`). For a subclass such as vcc it is false, so
+after a committed or a no-change `/compress` the engine's `on_session_end` is not called and Hermes
+does not close that database; it goes when the objects are collected. (When the compress raises,
+`:98-100` does call `_end_engine`.) The exact-class check at `:117` would fix this too.

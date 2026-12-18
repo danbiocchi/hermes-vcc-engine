@@ -13,10 +13,15 @@ exact same lines in the same order and produces the exact same matches.
 
 Ranking, caps, noise filtering, the budget and formatting mirror Hermes's
 ``agent.context_compressor._build_anchor_index`` (MIT License, Copyright (c) 2025 Nous
-Research), using Hermes's own patterns and constants imported at runtime. A pattern this
-module doesn't know is scanned in full, so an upstream change can cost speed, never output.
-On top of that the engine checks this module against Hermes's builder before trusting it
-(``verify``) and compares both on the first real compaction of every process.
+Research), using Hermes's own patterns and constants imported at runtime. Up to Hermes
+v1.0.5 the patterns, the noise set, the budget and the heading all live in
+``agent.context_compressor``. From v1.0.6 (Hermes commit dab8eca86f) they live in
+``agent.anchors`` next to the builder that does the work (``build_anchor_index(text)``), and
+``agent.context_compressor`` keeps ``_build_anchor_index(turns)`` and imports the heading;
+``_anchor_module`` finds the constants in either place. A pattern this module doesn't know is
+scanned in full, so an upstream change can cost speed, never output. On top of that the
+engine checks this module against Hermes's builder before trusting it (``verify``) and
+compares both on the first real compaction of every process.
 """
 
 from __future__ import annotations
@@ -60,6 +65,29 @@ def _hermes():
     import agent.context_compressor as cc
 
     return cc
+
+
+# The constants ``build`` mirrors. ``_LEAN_ANCHOR_HEADING`` is not among them: Hermes imports it
+# back into ``agent.context_compressor`` (agent/context_compressor.py:23 on v1.0.6), so ``cc`` has it
+# on every version.
+_CONSTANTS = ("_ANCHOR_PATTERNS", "_ANCHOR_NOISE", "_LEAN_ANCHOR_BUDGET_CHARS")
+
+
+def _anchor_module(cc: Any) -> Any:
+    """The module that holds Hermes's anchor patterns, noise set and budget.
+
+    ``cc`` itself on Hermes up to v1.0.5 (and on any stand-in that carries its own three
+    constants), else ``agent.anchors`` where Hermes v1.0.6 moved them (agent/anchors.py:32-43);
+    its builder reads them as module globals, so a patch there is seen by both builders. When
+    neither has all three, ``cc`` is returned and the ``AttributeError`` that follows turns the
+    fast path off, as a missing constant always has."""
+    if all(hasattr(cc, name) for name in _CONSTANTS):
+        return cc
+    try:
+        module = importlib.import_module("agent.anchors")
+    except Exception:
+        return cc
+    return module if all(hasattr(module, name) for name in _CONSTANTS) else cc
 
 
 def _literal_lines(text: str, literals: tuple[str, ...], cap: int) -> Optional[list[str]]:
@@ -175,9 +203,10 @@ def build(turns: list[dict[str, Any]], cc: Any = None) -> str:
 
     sections: list[str] = []
     used = 0
-    noise = cc._ANCHOR_NOISE
-    budget = cc._LEAN_ANCHOR_BUDGET_CHARS
-    for label, pattern, cap in cc._ANCHOR_PATTERNS:
+    rules = _anchor_module(cc)
+    noise = rules._ANCHOR_NOISE
+    budget = rules._LEAN_ANCHOR_BUDGET_CHARS
+    for label, pattern, cap in rules._ANCHOR_PATTERNS:
         counts: dict[str, int] = {}
         last_seen: dict[str, int] = {}
         for n, m in enumerate(pattern.finditer(_candidate_text(text, n_lines, pattern))):
@@ -208,7 +237,7 @@ def _footer(cc: Any) -> str:
     if _FOOTER is None:
         probe = "fix/anchor-probe"
         reference = cc._build_anchor_index([{"content": probe}])
-        label = next(lbl for lbl, pat, _ in cc._ANCHOR_PATTERNS if pat.search(probe))
+        label = next(lbl for lbl, pat, _ in _anchor_module(cc)._ANCHOR_PATTERNS if pat.search(probe))
         head = "\n\n" + cc._LEAN_ANCHOR_HEADING + "\n" + f"{label}: {probe}"
         if not reference.startswith(head):
             raise RuntimeError("Hermes anchor index layout changed")

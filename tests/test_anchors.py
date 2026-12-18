@@ -41,6 +41,9 @@ _BITS = [
     "Traceback (most recent call last)", "KeyError", "#1234", "#12", "#123456", "@someone", "@teknium", "@ab",
     "https://example.com/a/very/long/path", "http://short.io/abcdefghij)", "deadbeefcafe", "0123456789abcdef01",
     "DEADBEEF01", "xdeadbeef012", "é", "中文", "🙂", "\u2028", "\r\n", "\n", " ", ".", ",", ";", ":", "_", "-",
+    # Dense path runs: Hermes v1.0.6 scans the files pattern with its own walker (agent/anchors.py:11-27, 55),
+    # so the random lists must also compare that walker with re.finditer, which anchors.build uses.
+    "a/b/c.py", "/x.y/z.json", "//a.py", "a/.py", "./.x/y.md", "a/b.c/d", "a-b/c_d.tsx", "/", "../up/x.toml",
 ]
 
 
@@ -48,6 +51,41 @@ def test_verify_passes_against_this_hermes(cc):
     import anchors
 
     assert anchors.verify(cc) is True
+
+
+def test_the_constants_are_found_where_this_hermes_keeps_them(cc, monkeypatch):
+    """Hermes v1.0.6 (commit dab8eca86f) moved the patterns, the noise set and the budget from
+    ``agent.context_compressor`` to ``agent.anchors``. Reading them from ``cc`` alone raised an
+    AttributeError there, so the self-check failed and the fast path was off in every process. A module
+    that carries its own three constants (every older Hermes) is still read as is, and a Hermes with
+    them in neither place turns the fast path off instead of failing a compaction."""
+    import sys
+    import types
+
+    import anchors
+
+    rules = anchors._anchor_module(cc)
+    for name in ("_ANCHOR_PATTERNS", "_ANCHOR_NOISE", "_LEAN_ANCHOR_BUDGET_CHARS"):
+        assert hasattr(rules, name), name
+    assert rules is (cc if hasattr(cc, "_ANCHOR_NOISE") else sys.modules["agent.anchors"])
+
+    # A namespace with its own constants: only its two patterns run and its own noise set drops "#1234".
+    own_patterns = [entry for entry in rules._ANCHOR_PATTERNS if entry[0] in ("PRs/issues", "branches")]
+    own = types.SimpleNamespace(
+        _ANCHOR_PATTERNS=own_patterns, _ANCHOR_NOISE=frozenset({"#1234"}), _LEAN_ANCHOR_BUDGET_CHARS=7_000,
+        _LEAN_ANCHOR_HEADING=cc._LEAN_ANCHOR_HEADING, _build_anchor_index=cc._build_anchor_index)
+    assert len(own_patterns) == 2
+    assert anchors._anchor_module(own) is own
+    index = anchors.build([{"content": "#1234 and #5678 in src/a.py on fix/abc-def"}], own)
+    assert "PRs/issues: #5678\nbranches: fix/abc-def\n" in index
+    assert "#1234" not in index and "src/a.py" not in index
+
+    # Neither place: no constants on cc and agent.anchors cannot be imported.
+    bare = types.SimpleNamespace(_LEAN_ANCHOR_HEADING=cc._LEAN_ANCHOR_HEADING,
+                                 _build_anchor_index=cc._build_anchor_index)
+    monkeypatch.setitem(sys.modules, "agent.anchors", None)
+    assert anchors._anchor_module(bare) is bare
+    assert anchors.verify(bare) is False
 
 
 def test_identical_on_fixtures_and_transcripts(cc):
@@ -85,22 +123,28 @@ def test_identical_with_crlf_unicode_and_lone_surrogates(cc):
 
 
 def test_unknown_pattern_is_scanned_in_full(cc, monkeypatch):
+    import anchors
+
+    rules = anchors._anchor_module(cc)  # the module whose global Hermes's builder iterates
     extra = ("tickets", re.compile(r"JIRA-\d+"), 10)
-    monkeypatch.setattr(cc, "_ANCHOR_PATTERNS", [*cc._ANCHOR_PATTERNS, extra])
+    monkeypatch.setattr(rules, "_ANCHOR_PATTERNS", [*rules._ANCHOR_PATTERNS, extra])
     assert same(cc, [{"content": "fix JIRA-12 in src/a.py\nJIRA-12 again, JIRA-9"}])
 
 
 def test_changed_pattern_falls_back_to_a_full_scan(cc, monkeypatch):
+    import anchors
+
+    rules = anchors._anchor_module(cc)
     patched = [(label, re.compile(pat.pattern + "|zzz-anchor") if label == "files" else pat, cap)
-               for label, pat, cap in cc._ANCHOR_PATTERNS]
-    monkeypatch.setattr(cc, "_ANCHOR_PATTERNS", patched)
+               for label, pat, cap in rules._ANCHOR_PATTERNS]
+    monkeypatch.setattr(rules, "_ANCHOR_PATTERNS", patched)
     assert same(cc, [{"content": "zzz-anchor here\nsrc/a.py there"}])
 
 
 def test_verify_catches_a_broken_prefilter(cc, monkeypatch):
     import anchors
 
-    files_src = next(p.pattern for label, p, _ in cc._ANCHOR_PATTERNS if label == "files")
+    files_src = next(p.pattern for label, p, _ in anchors._anchor_module(cc)._ANCHOR_PATTERNS if label == "files")
     monkeypatch.setitem(anchors._PREFILTERS, files_src, ("literals", (".nothing",), "/"))
     assert anchors.verify(cc) is False
 
@@ -128,15 +172,18 @@ def test_verify_catches_a_build_that_reads_raw_user_text(cc, monkeypatch):
 def test_prefilters_only_cover_patterns_hermes_has(cc):
     import anchors
 
-    assert set(anchors._PREFILTERS) <= {p.pattern for _, p, _ in cc._ANCHOR_PATTERNS}
+    assert set(anchors._PREFILTERS) <= {p.pattern for _, p, _ in anchors._anchor_module(cc)._ANCHOR_PATTERNS}
 
 
 def test_a_pattern_hermes_compiles_with_other_flags_is_scanned_in_full(cc, monkeypatch):
     """Found in review: the prefilters were found by a pattern's source alone, and every one of them is
     case-sensitive. A Hermes pattern with the same source and re.IGNORECASE would have lost the matches
     on the lines a prefilter skips (an uppercase hash, an uppercase URL, a lowercase error name)."""
-    patterns = [(label, re.compile(p.pattern, p.flags | re.IGNORECASE), cap) for label, p, cap in cc._ANCHOR_PATTERNS]
-    monkeypatch.setattr(cc, "_ANCHOR_PATTERNS", patterns)
+    import anchors
+
+    rules = anchors._anchor_module(cc)
+    patterns = [(label, re.compile(p.pattern, p.flags | re.IGNORECASE), cap) for label, p, cap in rules._ANCHOR_PATTERNS]
+    monkeypatch.setattr(rules, "_ANCHOR_PATTERNS", patterns)
     lines = ["commit DEADBEEF01 landed", "see HTTPS://EXAMPLE.COM/some/long/path", "valueerror: boom"]
     turns = [{"role": "tool", "content": "\n".join(lines + ["plain text line"] * 20)}]
     index = cc._build_anchor_index(turns)

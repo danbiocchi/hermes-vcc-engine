@@ -5,9 +5,10 @@ network endpoint, the Claude Code CLI bridge included), ``context.vcc.only_local
 config.yaml decides, unless someone typed ``/vcc on`` or ``/vcc off`` in a chat.
 
 That choice is one switch per Hermes profile, kept in ``<HERMES_HOME>/vcc_state.json``. A file, so
-it reaches every process that runs chats (WebUI, gateway, CLI) and survives restarts. It is not
-per chat: Hermes's WebUI calls plugin commands without saying which chat they came from. Engines
-read the file at each compaction check, so a change applies from the next compaction.
+it reaches every process that runs chats (Webapp, Desktop, TUI, gateway, CLI) and survives
+restarts. It is not per chat: the switch is one per profile by design, so every chat and every
+process agrees on it. Engines read the file at each compaction check, so a change applies from the
+next compaction.
 """
 
 from __future__ import annotations
