@@ -3,7 +3,9 @@
 Enable with ``context.engine: vcc`` in config.yaml. See README.md.
 """
 
-__version__ = "0.5.0"
+import os
+
+__version__ = "0.6.0"
 
 
 def register(ctx) -> None:
@@ -22,7 +24,9 @@ def _register_command(ctx, handler) -> None:
         return  # a Hermes without plugin commands: the config option still works
     try:  # a second load (e.g. Hermes probing installed engines) must not warn about a duplicate
         from hermes_cli.plugins import get_plugin_commands
-        if "vcc" in (get_plugin_commands() or {}):
+        # In Hermes's plugin host (plugins.isolation: host) asking is itself the second load, and would
+        # leave the command unregistered.
+        if os.environ.get("HERMES_PLUGIN_HOST_PROCESS") != "1" and "vcc" in (get_plugin_commands() or {}):
             return
     except Exception:
         pass

@@ -15,16 +15,17 @@ from __future__ import annotations
 
 import inspect
 import logging
+import os
+import re
 import sys
 import time
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from agent.context_compressor import ContextCompressor
 
 try:  # loaded as a package (Hermes plugin loader)
-    from . import anchors, projector, toggle
+    from . import projector, toggle
 except ImportError:  # loaded as a top-level module (tests, tooling)
-    import anchors  # type: ignore[no-redef]
     import projector  # type: ignore[no-redef]
     import toggle  # type: ignore[no-redef]
 
@@ -52,30 +53,17 @@ _DEFAULTS: dict[str, Any] = {
     "min_budget_tokens": 1500,
     "max_budget_tokens": 8000,
     "fallback_to_llm": True,     # on an unexpected projection error, use the stock summary
-    "fast_anchors": True,        # build Hermes's anchor index with anchors.py (same output, faster)
     "only_local_models": False,  # True: hosted models get the stock LLM summary unless /vcc on (toggle.py)
     "cold_cache_prune": False,   # True: let Hermes stub old tool results once the prompt cache has expired
     "idle_compaction": False,    # True: let Hermes compact an idle chat that is under the compaction threshold
 }
 _CHARS_PER_TOKEN = 4  # same rough ratio Hermes's own estimator uses
 
-# anchors.build() must reproduce Hermes's anchor index byte for byte. It is checked against
-# Hermes's builder once per process on an edge-case fixture and again on the first real
-# compaction; any disagreement or error turns it off for the rest of the process.
-_FAST_ANCHORS: dict[str, Any] = {"fixture_ok": None, "live_ok": False, "disabled": ""}
-
-
-def _disable_fast_anchors(reason: str) -> None:
-    if not _FAST_ANCHORS["disabled"]:
-        _FAST_ANCHORS["disabled"] = reason
-        logger.warning("vcc: fast anchor index off (%s); Hermes builds it as usual", reason)
-
-
 # On every automatic compaction, and on /compress with no topic, Hermes passes a focus string it
 # builds itself from the last three user turns ("Recent user focus:" and one "- <turn>" line each).
 # It is written for the summary model. As a projector focus its words ("recent", "user", "with",
 # "file" ...) mark a large share of the log as keep, and the budget fit then shortens or drops user
-# turns and failed results to make room (bench/focus.py). So the projector gets a focus only for a
+# turns and failed results to make room. So the projector gets a focus only for a
 # topic someone typed. The hint is told apart by its fixed opening text, taken from Hermes's own
 # function once per process, so the wording cannot drift from the Hermes that is running.
 _AUTO_FOCUS: dict[str, Optional[str]] = {"prefix": None}  # None: not asked yet; "": shape unknown
@@ -201,7 +189,7 @@ def _compressor_kwargs(cfg: Mapping[str, Any]) -> dict[str, Any]:
         "protect_first_n": int(_num(comp.get("protect_first_n", 3), 3, 0, 50)),
         "protect_last_n": int(_num(comp.get("protect_last_n", 20), 20, 1, 500)),
         "summary_target_ratio": _num(comp.get("target_ratio", 0.20), 0.20, 0.10, 0.80),
-        "abort_on_summary_failure": bool(comp.get("abort_on_summary_failure", False)),
+        "abort_on_summary_failure": toggle.flag(comp.get("abort_on_summary_failure"), False),
         "model_thresholds": thresholds,
         "threshold_tokens_cap": cap,
         "min_tail_user_messages": int(_num(comp.get("min_tail_user_messages", 1), 1, 1, 20)),
@@ -221,9 +209,8 @@ def _engine_options(cfg: Mapping[str, Any]) -> dict[str, Any]:
                                       _DEFAULTS["min_budget_tokens"], 300, 50_000)),
         "max_budget_tokens": int(_num(raw.get("max_budget_tokens", _DEFAULTS["max_budget_tokens"]),
                                       _DEFAULTS["max_budget_tokens"], 500, 100_000)),
-        "fallback_to_llm": bool(raw.get("fallback_to_llm", _DEFAULTS["fallback_to_llm"])),
-        "fast_anchors": bool(raw.get("fast_anchors", _DEFAULTS["fast_anchors"])),
-        "only_local_models": bool(raw.get("only_local_models", _DEFAULTS["only_local_models"])),
+        "fallback_to_llm": toggle.flag(raw.get("fallback_to_llm"), _DEFAULTS["fallback_to_llm"]),
+        "only_local_models": toggle.flag(raw.get("only_local_models"), _DEFAULTS["only_local_models"]),
         # Strict on purpose: this option lets Hermes rewrite context, so only a real YAML true turns it
         # on. With bool() the string "false" would.
         "cold_cache_prune": raw.get("cold_cache_prune", _DEFAULTS["cold_cache_prune"]) is True,
@@ -244,7 +231,7 @@ _IDLE_GATE_MODULE = "agent.prompt_cache_lifecycle.edge"
 _IDLE_GATE_FUNC = "_compressor_blocked"
 _COOLDOWN_METHOD = "get_active_compression_failure_cooldown"
 _IDLE_HOLD = {"reason": "vcc: idle compaction held below the compaction threshold"}
-_IDLE_GATE: dict[str, Any] = {"state": None, "warned": False}  # once per process, like _FAST_ANCHORS
+_IDLE_GATE: dict[str, Any] = {"state": None, "warned": False}  # once per process
 
 
 def _tokens(value: Any) -> int:
@@ -404,8 +391,9 @@ class VccEngine(ContextCompressor):
         kwargs.update(overrides)
         kwargs.setdefault("quiet_mode", True)
         super().__init__(model=kwargs.pop("model", ""), **kwargs)
-        self._vcc_config = cfg
+        self._vcc_config = config  # None: a clone reads config.yaml again, as Hermes does for each agent
         self._vcc_options = _engine_options(cfg)
+        self._vcc_codex_raise = toggle.flag(_section(cfg, "compression").get("codex_gpt55_autoraise"), True)
         self._vcc_overrides = dict(overrides)
         self._vcc_last_ms: Optional[float] = None
         self._vcc_runs = 0
@@ -416,6 +404,7 @@ class VccEngine(ContextCompressor):
         self._vcc_older_turns = 0  # turns projected as older than the previous summary at the last projection
         missing = _missing_seams()
         self._vcc_passthrough = bool(missing)
+        toggle.note(missing=missing)
         if missing:
             logger.warning(
                 "vcc: this Hermes build lacks %s; using stock LLM summaries until the plugin is updated",
@@ -436,6 +425,20 @@ class VccEngine(ContextCompressor):
     @_aux_context_ceiling.setter
     def _aux_context_ceiling(self, value: Optional[int]) -> None:
         self._vcc_aux_ceiling = value
+        if value is not None:
+            # The probe has just written the lowered trigger, and writes its share of the window next.
+            self._vcc_trigger_stale = True
+
+    # Hermes v0.23 and later can write a summary ahead of the compaction, with its summary model, and use
+    # it when the compaction comes. While vcc writes the summaries there is nothing to prepare, and one
+    # that Hermes prepared before a ``/vcc on`` must not be used. Hermes takes None for "off".
+    @property
+    def prepared_compaction(self) -> Any:
+        return None if self._vcc_engaged() else getattr(self, "_vcc_prepared", None)
+
+    @prepared_compaction.setter
+    def prepared_compaction(self, value: Any) -> None:
+        self._vcc_prepared = value
 
     def _vcc_engaged(self) -> bool:
         """Whether this engine writes the summary now, or Hermes's stock LLM summary does.
@@ -457,15 +460,21 @@ class VccEngine(ContextCompressor):
         return override, "/vcc"
 
     def _vcc_sync_trigger(self) -> None:
-        """Re-derive the trigger when ``/vcc`` flipped who writes the summary since it was computed.
+        """Re-derive the trigger when ``/vcc`` flipped who writes the summary since it was computed, or when
+        Hermes's feasibility probe lowered it for a summariser that does not run.
 
         The summariser's window caps the trigger only while Hermes summarises (``_aux_context_ceiling``),
-        and Hermes applies that cap when it computes the trigger, so a flip mid-session recomputes it the
-        way ``update_model`` does."""
+        and Hermes applies that cap when it computes the trigger, so this recomputes it the way
+        ``update_model`` does."""
         engaged = self._vcc_engaged()
         last = getattr(self, "_vcc_trigger_engaged", None)
-        self._vcc_trigger_engaged = engaged
-        if last is None or last == engaged:
+        flipped = last is not None and last != engaged
+        stale = engaged and getattr(self, "_vcc_trigger_stale", False)
+        self._vcc_trigger_engaged, self._vcc_trigger_stale = engaged, False
+        if engaged and (flipped or not getattr(self, "_vcc_cooldown_seen", False)):
+            self._vcc_cooldown_seen = True
+            self._vcc_end_model_cooldown()
+        if not (flipped or stale):
             return
         try:
             self._base_threshold_percent, self.threshold_percent, self.threshold_tokens = self._derive_trigger(
@@ -473,15 +482,56 @@ class VccEngine(ContextCompressor):
             self._apply_threshold_tokens_cap()
             self._tail_token_budget = None  # lean mode recalibrates from the new trigger
         except Exception as exc:  # an older Hermes: the next update_model() recomputes it
-            logger.debug("vcc: could not recompute the trigger after /vcc (%s)", exc)
+            logger.debug("vcc: could not recompute the trigger (%s)", exc)
+
+    def _vcc_end_model_cooldown(self) -> None:
+        """A pause after failures of the summary model has no say over a projection. Hermes keeps it with the
+        session, so a new agent can find one from before vcc wrote the summaries. The pause after a session
+        that could not be split is about the store, and stays."""
+        try:
+            pause = self.get_active_compression_failure_cooldown()
+            if pause and not str(pause.get("error") or "").startswith("session_split_failed"):
+                self._clear_compression_failure_cooldown()
+        except Exception as exc:
+            logger.debug("vcc: could not end the summary model's cooldown (%s)", exc)
 
     def should_compress_info(self, *args: Any, **kwargs: Any) -> tuple[bool, Optional[str]]:
         self._vcc_sync_trigger()
         return super().should_compress_info(*args, **kwargs)
 
+    # Hermes asks these two before an automatic compaction, to save a call to a summary model that keeps
+    # failing or would gain little, and then puts a static notice where the summary goes. A projection
+    # calls no model.
+    def _fallback_streak_skip(self, *args: Any, **kwargs: Any) -> bool:
+        return False if self._vcc_engaged() else super()._fallback_streak_skip(*args, **kwargs)
+
+    def _feasibility_skip(self, *args: Any, **kwargs: Any) -> bool:
+        return False if self._vcc_engaged() else super()._feasibility_skip(*args, **kwargs)
+
     def clone_for_agent(self) -> "VccEngine":
         # A fresh instance per agent: no shared mutable state, nothing deepcopy could trip on.
         return type(self)(config=self._vcc_config, **self._vcc_overrides)
+
+    def _vcc_raise_threshold(self, model: str, provider: str) -> None:
+        """The higher trigger Hermes gives some models on the Codex route, as a ``model_thresholds`` entry.
+
+        Hermes works it out for its own compressor and tells the user, but does not pass it to a plugin
+        engine. An entry of the user's own for the model stands, and so does a higher threshold."""
+        own = getattr(self, "_vcc_raised", None)  # what this method added for the model before
+        thresholds = {k: v for k, v in (self.model_thresholds or {}).items() if (k, v) != own}
+        self._vcc_raised = None
+        try:
+            from agent.auxiliary_client import _compression_threshold_for_model
+            from agent.context_compressor import resolve_model_threshold
+
+            raised = _compression_threshold_for_model(model, provider, allow_codex_gpt55_autoraise=self._vcc_codex_raise)
+            if (raised and raised > self._config_threshold_percent
+                    and resolve_model_threshold(model, thresholds, None, provider) is None):
+                self._vcc_raised = (f"{provider}:{model}", raised)
+                thresholds[self._vcc_raised[0]] = raised
+        except Exception as exc:  # a Hermes without these helpers: the configured trigger
+            logger.debug("vcc: no per-model trigger (%s: %s)", type(exc).__name__, exc)
+        self.model_thresholds = thresholds
 
     def update_model(self, model: str, context_length: int, *args: Any, **kwargs: Any) -> None:
         # Hermes builds its own compressor with max_tokens=_compressor_max_tokens(agent) but
@@ -496,8 +546,10 @@ class VccEngine(ContextCompressor):
             if implied is not None:
                 kwargs["max_tokens"] = implied
         self._vcc_models_seen += 1
+        self._vcc_raise_threshold(model, kwargs.get("provider", args[2] if len(args) > 2 else ""))
         super().update_model(model, context_length, *args, **kwargs)
-        self._vcc_trigger_engaged = self._vcc_engaged()  # the mode this trigger was computed for
+        # The mode this trigger was computed for, without the probe's limit when vcc is engaged.
+        self._vcc_trigger_engaged, self._vcc_trigger_stale = self._vcc_engaged(), False
 
     def prune_tool_results_only(self, messages: list[dict[str, Any]], current_tokens: Optional[int] = None,
                                 **kwargs: Any) -> tuple[list[dict[str, Any]], int]:
@@ -543,6 +595,8 @@ class VccEngine(ContextCompressor):
         and so does every caller on a Hermes without that gate. Keep-alive requests are not affected:
         the engine has no say in them."""
         options = getattr(self, "_vcc_options", None)  # unset while ContextCompressor.__init__ runs
+        if options:
+            self._vcc_sync_trigger()  # Hermes asks this before should_compress: /vcc on ends the cooldown here
         if options and not options["idle_compaction"]:
             try:
                 caller = sys._getframe(1)
@@ -574,6 +628,8 @@ class VccEngine(ContextCompressor):
         """``on`` (Hermes's behaviour), ``held``, or why there is nothing to hold or the hold does nothing."""
         if self._vcc_options["idle_compaction"]:
             return "on"
+        if os.environ.get("HERMES_PLUGIN_HOST_PROCESS") == "1":  # plugins.isolation: host
+            return "NOT held (the plugin runs in Hermes's plugin host)"
         gate = _idle_gate(load=True)
         if gate == "changed":
             _warn_idle_gate_changed()
@@ -602,39 +658,8 @@ class VccEngine(ContextCompressor):
             "vcc_older_turns": (f"error ({_OLDER_ROWS['error']})" if _OLDER_ROWS["error"]
                                 else getattr(self, "_vcc_older_turns", 0)),
             "vcc_last_ms": self._vcc_last_ms,
-            "vcc_fast_anchors": (
-                "off (config)" if not self._vcc_options["fast_anchors"]
-                else f"off ({_FAST_ANCHORS['disabled']})" if _FAST_ANCHORS["disabled"]
-                else "on" if _FAST_ANCHORS["live_ok"] else "pending first check"
-            ),
         })
         return status
-
-    def _vcc_fast_anchor_section(self, cc: Any, summary: str, turns: list[dict[str, Any]]) -> Optional[str]:
-        """Hermes's anchor section for ``turns``, built faster. ``None`` leaves it to Hermes."""
-        state = _FAST_ANCHORS
-        if not self._vcc_options["fast_anchors"] or state["disabled"]:
-            return None
-        if getattr(self, "tail_mode", "lean") != "lean":
-            return None  # Hermes adds no lean sections in legacy mode
-        try:
-            if state["fixture_ok"] is None:
-                state["fixture_ok"] = anchors.verify(cc)
-                if not state["fixture_ok"]:
-                    _disable_fast_anchors("self-check against Hermes's builder failed")
-                    return None
-            if cc._LEAN_ANCHOR_HEADING in summary:
-                return None  # Hermes would skip the section, so must we
-            fast = anchors.build(turns, cc)
-            if not state["live_ok"]:
-                if fast != cc._build_anchor_index(turns):
-                    _disable_fast_anchors("differed from Hermes's builder on a real compaction")
-                    return None
-                state["live_ok"] = True
-            return fast or None
-        except Exception as exc:  # the optimization must never be the reason a compaction fails
-            _disable_fast_anchors(f"{type(exc).__name__}: {exc}")
-            return None
 
     # ------------------------------------------------------------------ turns older than the summary
 
@@ -645,8 +670,15 @@ class VccEngine(ContextCompressor):
         Not one of ``_REQUIRED_METHODS``: a Hermes without this method never calls it, and with
         another signature or result shape nothing is noted, which keeps the order of 0.4.5."""
         scan = super()._scan_window_handoffs(*args, **kwargs)
+        given = dict(zip(_SCAN_ARGS, args)) | kwargs
+        self._vcc_head_requests, self._vcc_lost_calls = [], None
         try:
-            self._vcc_older_rows = self._vcc_find_older_rows(scan, dict(zip(_SCAN_ARGS, args)) | kwargs)
+            self._vcc_head_requests = self._vcc_find_head_requests(given)
+            self._vcc_lost_calls = self._vcc_find_lost_calls(scan, given)
+        except Exception as exc:  # a shape the engine does not know: the turns go as Hermes hands them over
+            logger.debug("vcc: could not read the rows around the window (%s: %s)", type(exc).__name__, exc)
+        try:
+            self._vcc_older_rows = self._vcc_find_older_rows(scan, given)
         except Exception as exc:  # never the reason a compaction fails
             self._vcc_older_rows = None
             reason = f"{type(exc).__name__}: {exc}"
@@ -697,13 +729,42 @@ class VccEngine(ContextCompressor):
             return None  # the head has to open with a real user turn: the session's first request
         return list(lead)
 
+    # ------------------------------------------------------------------ rows around the window
+
+    def _vcc_find_head_requests(self, given: Mapping[str, Any]) -> list[Any]:
+        """The user's requests in front of the window, which stay in the context, oldest first."""
+        messages, start = given.get("messages"), given.get("compress_start")
+        if not isinstance(messages, list) or type(start) is not int:
+            return []
+        rows = (projector.without_report(m) for m in messages[:max(0, start)] if isinstance(m, Mapping))
+        return [m for m in rows if m and m.get("role") == "user" and self._vcc_is_real_user(m)
+                and projector.content_text(m.get("content")).strip()]
+
+    def _vcc_find_lost_calls(self, scan: Any, given: Mapping[str, Any]) -> Optional[tuple[Any, dict[str, Any]]]:
+        """``(the row behind it, the calls)`` when Hermes merged the last summary into an assistant row that
+        had tool calls and no text. Without the summary nothing is left of its text, so Hermes keeps the
+        whole row out of the window, while the results of its calls are in it."""
+        messages, indices = given.get("messages"), getattr(scan, "summary_indices", None)
+        if not indices or not isinstance(messages, list):
+            return None
+        at = max(indices)
+        row = messages[at]
+        if (row.get("role") != "assistant" or not row.get("tool_calls") or at + 1 >= len(messages)
+                or self._strip_context_summary_handoff_message(dict(row)) is not None):
+            return None
+        return messages[at + 1], {**row, "content": ""}
+
     # ------------------------------------------------------------------ summary override
 
-    def _vcc_budget_chars(self, turns: list[dict[str, Any]]) -> int:
+    def _vcc_budget_chars(self, turns: list[dict[str, Any]], previous: Optional[str] = None) -> int:
         opts = self._vcc_options
         window = int(getattr(self, "context_length", 0) or 0)
         by_window = int(window * opts["budget_ratio"]) if window > 0 else opts["max_budget_tokens"]
         by_content = self._compute_summary_budget(turns)  # Hermes's own content-scaled budget
+        # It counts the turns of this compaction only. What the previous summary carries needs its room too,
+        # or a small compaction squeezes the whole session into the minimum. Hermes's ceiling still holds.
+        carried = by_content + _carried_chars(previous) // _CHARS_PER_TOKEN
+        by_content = max(by_content, min(carried, self.max_summary_tokens))
         tokens = min(by_window, by_content, opts["max_budget_tokens"])
         return max(opts["min_budget_tokens"], tokens) * _CHARS_PER_TOKEN
 
@@ -727,6 +788,8 @@ class VccEngine(ContextCompressor):
         # pass scans its own copy first. A scan whose compaction adopts a prepared summary leaves it set
         # until the next scan replaces it.
         older_rows, self._vcc_older_rows = getattr(self, "_vcc_older_rows", None), None
+        head_requests, self._vcc_head_requests = getattr(self, "_vcc_head_requests", None) or [], []
+        lost_calls, self._vcc_lost_calls = getattr(self, "_vcc_lost_calls", None), None
         # An argument this engine does not know: Hermes's own summary takes it, unless LLM summaries are
         # off (fallback_to_llm: false), in which case the projection runs without it.
         unknown = bool(args or kwargs) and self._vcc_options["fallback_to_llm"]
@@ -762,20 +825,31 @@ class VccEngine(ContextCompressor):
             # Equality, not identity: Hermes's prepared pass hands this method a deep copy of the turns.
             older = len(older_rows) if (older_rows and previous
                                         and turns_to_summarize[:len(older_rows)] == older_rows) else 0
-            redacted_previous = cc._redact_compaction_text(previous) if previous else None
+            redact = cc._redact_compaction_text
+            if not previous:
+                redacted_previous = None
+            elif previous == getattr(self, "_vcc_own_summary", None):
+                redacted_previous = previous  # redacted when this engine wrote it
+            elif projector._is_own_summary(previous):
+                redacted_previous = _redact_lines(redact, previous)
+            else:
+                redacted_previous = redact(previous)
             # What the projector takes as older, which can be 0 where ``older`` is not (a previous
             # summary that is not one of vcc's, a tool call and its result on two sides of the split).
             used = projector.older_turns_used(turns_to_summarize, older, redacted_previous)
 
             body = projector.project(
-                turns_to_summarize,
-                budget_chars=self._vcc_budget_chars(turns_to_summarize),
+                _with_row_ids(self, _with_lost_calls(turns_to_summarize, lost_calls)),
+                budget_chars=self._vcc_budget_chars(turns_to_summarize, redacted_previous),
                 session_id=getattr(self, "_session_id", "") or "",
                 previous=redacted_previous,
                 is_real_user=self._vcc_is_real_user,
                 focus=_typed_focus(focus_topic),  # Hermes's automatic hint is not a topic
-                memory_context=memory_context,
+                memory_context=redact(memory_context) if memory_context else "",
                 older_turns=older,
+                limits=projector.Limits(redact=_stable_redactor(redact)),
+                head_requests=head_requests,
+                user_text=_user_text,
             )
             if not has_user_turn:
                 body = _force_no_user_task(body)
@@ -789,21 +863,19 @@ class VccEngine(ContextCompressor):
             # user turn when there is one (what Hermes writes too), else the previous summary's request,
             # which the projector carried. Otherwise Hermes grounds it as always. This stays right
             # whatever Hermes does here later: it is only ever given turns newer than that request.
-            summary = cc._redact_compaction_text(body)
+            summary = _redact_lines(redact, body)
             summary = cc._reinject_pruned_skill_markers(summary, pruned_skills)
             task_turns = turns_to_summarize[used:] if used and _names_a_request(redacted_previous) else turns_to_summarize
+            # A row of Hermes's own about background work is no request, but one can stand behind it.
+            task_turns = [row for row in map(projector.without_report, task_turns) if row]
             summary = self._ground_historical_task_snapshot(summary, task_turns)
-            anchor_section = self._vcc_fast_anchor_section(cc, summary, turns_to_summarize)
-            if anchor_section:
-                # _augment_summary_lean skips any section whose heading is already present, so
-                # this replaces only Hermes's slow anchor scan; the rest is still its own code.
-                summary += cc._redact_compaction_text(anchor_section)
             summary = self._augment_summary_lean(summary, turns_to_summarize)
             self._validate_summary_user_provenance(summary, has_user_turn)
         except AuxiliaryExplicitCancellation:
             raise
         except Exception as exc:
             self._vcc_fallbacks += 1
+            toggle.note(last=f"failed ({type(exc).__name__})")
             if not self._vcc_options["fallback_to_llm"]:
                 logger.warning("vcc: projection failed (%s); fallback disabled, no summary this pass", exc)
                 return None
@@ -825,11 +897,122 @@ class VccEngine(ContextCompressor):
             self._reset_consecutive_overload_aborts()
 
         self._vcc_runs += 1
+        self._vcc_own_summary = summary
         self._vcc_older_turns = used  # set only for a summary that was used, not one the fallback replaced
         self._vcc_last_ms = round((time.perf_counter() - started) * 1000, 2)
+        toggle.note(last=f"{len(turns_to_summarize)} messages into {len(summary):,} characters in {self._vcc_last_ms} ms")
         logger.info("vcc: projected %d turns into %d chars in %.1f ms (no LLM call)",
                     len(turns_to_summarize), len(summary), self._vcc_last_ms)
         return self._with_summary_prefix(summary)
+
+
+def _carried_chars(previous: Optional[str]) -> int:
+    """The length of what the projector reads of a previous summary: all but the sections Hermes rebuilds."""
+    if not previous:
+        return 0
+    preamble, sections = projector.split_sections(previous)
+    return len(preamble) + sum(len(heading) + 1 + len(text) for heading, text in sections.items()
+                               if heading not in projector._HERMES_LEAN_HEADINGS)
+
+
+def _redact_lines(redact: Callable[[str], str], text: str) -> str:
+    """``redact`` for a finished vcc summary, whose entries are one line each.
+
+    Some of Hermes's patterns span lines (a key block, a quoted flag value). Between two entries that each
+    quote one end of such a pattern they would mask everything, headings included. So when the number of
+    lines changes, every line is redacted by itself."""
+    out = redact(text)
+    return out if out.count("\n") == text.count("\n") else "\n".join(map(redact, text.split("\n")))
+
+
+def _stable_redactor(redact: Callable[[str], str]) -> Callable[[str], str]:
+    """``redact`` repeated until it changes nothing, once per text.
+
+    Hermes can mask a masked value again (a shorter one after a bearer token). A command in the previous
+    summary has been redacted more often than the same command in the new turns, and the two have to read
+    the same for a later success to be paired with the failure."""
+    known: dict[str, str] = {}
+
+    def stable(text: str) -> str:
+        out = known.get(text)
+        if out is None:
+            out = text
+            for _ in range(4):
+                again = redact(out)
+                if again == out:
+                    break
+                out = again
+            known[text] = out
+        return out
+
+    return stable
+
+
+# What a user sends during a turn (/steer) reaches the model in a frame of Hermes's own. The words between
+# "[" and "]" changed between releases, how it opens and closes did not.
+_STEER_RE = re.compile(r"\[OUT-OF-BAND USER MESSAGE[^\n]*\]\n(.*?)\n\[/OUT-OF-BAND USER MESSAGE\]", re.DOTALL)
+_SKILL_HEADER_RE = re.compile(r'\[IMPORTANT: The (?:user has invoked the )?"[^"\n]*" skill')
+
+
+def _user_text(text: str) -> str:
+    """The user's own words in a user turn: without the frame Hermes puts around a ``/steer`` or in front
+    of a request it restates after a compaction, and with a ``/skill`` turn as it was typed instead of the
+    whole skill. A text without those frames, or one a helper fails on, is returned as it is."""
+    words = text
+    try:
+        import agent.context_compressor as cc
+
+        frame = getattr(cc, "_INFLIGHT_TASK_REPLAY_HEADER", None)
+        while frame and words.lstrip().startswith(frame):
+            words = words.lstrip().removeprefix(frame).removeprefix("\n")
+        words = _STEER_RE.sub(lambda m: m.group(1), words)
+        if _SKILL_HEADER_RE.match(words):
+            typed = getattr(cc, "_typed_user_text", None)
+            if callable(typed):
+                words = typed(words)
+            else:  # before v0.22.5
+                from agent.skill_commands import describe_skill_invocation
+
+                words = describe_skill_invocation(words, separator=" ")
+    except Exception as exc:
+        logger.debug("vcc: could not read a user turn's own words (%s: %s)", type(exc).__name__, exc)
+        return text
+    return words if isinstance(words, str) and words.strip() else text
+
+
+def _with_lost_calls(turns: list[Any], lost: Optional[tuple[Any, dict[str, Any]]]) -> list[Any]:
+    """``turns`` with the calls ``_vcc_find_lost_calls`` found, back in front of the row they stood before."""
+    if lost is not None:
+        behind, calls = lost
+        for i, turn in enumerate(turns):
+            if turn is behind or turn == behind:  # equal, not the same: Hermes can hand over a copy
+                return [*turns[:i], calls, *turns[i:]]
+    return turns
+
+
+def _with_row_ids(engine: Any, turns: list[Any]) -> list[Any]:
+    """``turns`` with the row id of each message that came without one, looked up by ``message_uid``.
+
+    The messaging gateway and the API server load a chat's history without row ids, and a log line needs
+    one for a ref that session_search can open. Unchanged when the store cannot be read."""
+    if not any(isinstance(m, Mapping) and m.get("message_uid") and m.get("_row_id") is None for m in turns):
+        return turns
+    try:
+        session = engine._session_id
+        read = getattr(getattr(engine, "_session_db", None), "get_messages_as_conversation", None)
+        if callable(read):
+            rows = read(session, include_row_ids=True)
+        else:  # a Hermes that no longer hands plugin engines a SessionDB
+            from persistence.conversation.messages import ConversationRequest
+
+            stored = engine._store_interface().messages.read_conversation(session, ConversationRequest(include_row_ids=True))
+            rows = [m.as_openai_message() for m in stored]
+        ids = {m["message_uid"]: m["_row_id"] for m in rows if m.get("message_uid") and m.get("_row_id") is not None}
+    except Exception as exc:
+        logger.debug("vcc: could not look up row ids (%s: %s)", type(exc).__name__, exc)
+        return turns
+    return [{**m, "_row_id": ids[m["message_uid"]]}
+            if isinstance(m, Mapping) and m.get("_row_id") is None and m.get("message_uid") in ids else m for m in turns]
 
 
 def _names_a_request(summary: Optional[str]) -> bool:

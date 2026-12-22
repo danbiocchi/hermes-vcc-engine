@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.6.0
+
+A summary under pressure keeps some of everything, says what happened in more cases, and is right about more of it. Found by a fresh review of 0.5.0 against Hermes's source, by a new checker that reads the stored messages without the projector's code, and by an independent review of the result. Each fix has a test.
+
+**What a full summary keeps**
+
+- **No part takes the room of the others.** 0.5.0 gave up list entries before it shortened any request or failed result. In a session with one failing step in eight, the fourth summary listed no file and no command. The size fit is new: one table (`vcc/projector.py:_FILL`) gives requests, open failures, files and commands a share each, and then fills the rest in a fixed order, newest first. In that session, after five compactions on a 64K window (13,104 chars), a summary lists all 26 requests, 40 files and 25 commands; 0.5.0 listed the 26 requests and no file or command, 0.4.5 the lists and 5 requests (`bench/fit.py`, table in `docs/HOW-IT-WORKS.md` section 6). What it costs: an older failed result is in Blocked or counted, and not also a line of the log, and at small limits a few open failures more are only in the count.
+- **A long assistant text keeps its reasons.** When it has to be cut, sentences with "because", "instead of", "the cause was", "next step" and the like stay before the rest of its middle. A reply that ended a turn keeps up to 800 chars instead of 400, a request up to 2,000 instead of 600.
+- **A question answered with one word stays with its answer.** "Delete them?" is kept next to "yes".
+- **A summary by another compressor is cut by whole sections**, the active state, blockers, decisions and constraints first, instead of in the middle of a sentence. Its task and goal are taken over.
+- A command's outcome always shows its newest four groups. Up to 20 open failures of an earlier summary are carried, before 12.
+
+**What a summary says**
+
+- **Calls through Hermes's `tool_call` bridge are read as the tool they run.** Hermes makes most MCP and plugin calls, `process_manage` and `session_search` this way. They all counted as one tool, so any later success "fixed" an earlier failure of another tool, and background exits were not seen at all.
+- **Notes that Hermes appends to a result no longer change its outcome.** The first command in a folder with an `AGENTS.md` gets that file appended, which made the result unreadable as JSON: a failure could read as a success and the other way round.
+- **A command that timed out, was interrupted, refused, skipped or still waits for approval is not a success.** Neither is an exit 0 that Hermes itself marks as the exit of `tail` or `|| echo` with a failure in the output. Each has its own wording in Commands Run. A call that never started does not take the place of a real failure before it.
+- **The end of a background command is filed under the command**, also when it arrives in Hermes's completion notice, in a later compaction, or in a row with several notices. Commands Run gives the process id of one that is still running, so the agent can go on to poll or stop it. A failure that is reported late does not replace a newer one, and a process never ends twice or starts again, also when it was started in the first messages, which join the summary only at the second compaction.
+- **Hermes's own notices are results, not requests.** A finished background process or sub-agent could become the session's goal and its latest task. What a sub-agent reported is now in the log. When Hermes joins your request and such a report into one row, the request is found where Hermes joined them, and is still a request, and the task. The gateway's own footer no longer takes the place of the last words of an error.
+- **Answers to a `clarify` question are requests**, kept like any other thing the user said, also when only Hermes's stub of the answer is left.
+- **A file whose write was cut off says so**: `write attempted (outcome unknown)`. It used to read as written.
+- **Results that Hermes shortened are read for what they say and no more.** The exit code in the preview of a very large result counts. The stub of a search, a script or a web page does not say whether the call failed, so it neither fixes nor fails anything. The start and end of the output that newer stubs carry are the excerpt.
+- Files that a patch had changed before it failed are listed as changed. An answer to a question counts as yours also when Hermes put a note behind it.
+- **The goal is the first real request.** A greeting is not it, a request that stands above the summary is, and the text of Hermes's fallback summary is not. A note after the goal says when later requests exist.
+- **Fewer false fixes.** Two searches in one folder, two skills, two jobs or two MCP calls with different arguments are different calls. Long commands that differ only in the part that is cut are told apart by a short hash (`#3f2a`).
+- A request that Hermes restates behind a summary is listed once. A file named by its relative and its full path is listed once. A fix is listed once. Created and deleted files of a patch say so. Stubs that do not say how a call ended read `outcome not kept`.
+- The reason of a failure is found in more places: the error output of `browser_exec`, failed pages of `web_extract`, failed jobs. An error name at the start of a line is found too.
+
+**Safety**
+
+- **Secrets are redacted before a text is cut.** Half a token, or a private key without its last line, no longer looks like a secret to Hermes's redactor and could reach the summary. Every quoted text goes through the redactor, whatever it looks like.
+- Output can imitate a notice of Hermes's. No success is taken from a row whose header counts another number of notices than there are.
+- A path or tool name with a line separator could start a section of its own in the next summary. Names are now cleaned like any other text.
+- Chat-template markers of more models are neutralised, and so are quoted `MEDIA:` directives and the strings by which Hermes finds the edges of a summary.
+- Very deeply nested JSON can no longer raise an error.
+
+**In Hermes**
+
+- **A small compaction no longer squeezes the whole session.** The size limit counted only the new turns, so a compaction right after a big one cut a summary message of 33,000 chars to 22,400, and its log from 240 lines to 59. It now makes room for what the previous summary carries, up to Hermes's own ceiling.
+- **Hermes's summary model has no say while vcc writes the summary.** A few failed calls to it (before `/vcc on`, say) made Hermes put a static notice where the projection goes. Its context window could lower the trigger, its cooldown could hold a compaction back, also one stored with the session, and a summary it had prepared ahead could be used.
+- **`config.yaml` is read again for each new agent**, so a changed setting needs no restart. Yes/no options accept `yes`, `no`, `on`, `off` and quoted words: `only_local_models: "false"` used to mean true. `cold_cache_prune` and `idle_compaction` still need a real `true`.
+- The higher trigger Hermes gives some models on the Codex route applies to vcc too.
+- Log lines have `[#N]` ids in the messaging gateway and the API server as well, which load a chat without them. Where a message has none, the log header says so.
+- Tool calls in the message that the last summary was merged into are no longer lost.
+- `/vcc` says when vcc is loaded but not in use, and what its last summary was. It also works with `plugins.isolation: host`; the idle hold does not work there, and the status says so.
+- Removed: the plugin's own copy of Hermes's anchor index builder (`vcc/anchors.py`, `fast_anchors`). Hermes's is nearly as fast now, and the text is the same. An old `fast_anchors` key is ignored.
+- Known: when Hermes checks its summary model it can still tell you that it lowered this session's threshold. With vcc writing the summary that is not so.
+
+**For developers**
+
+- `bench/proofs.py` checks every statement of a summary, the open failures, the goal and the counts included, and plants 49 kinds of error that it has to reject (0.5.0: 19). It reads the stored rows by itself, from Hermes's formats. On 24 generated and 21 real sessions, once and in three compactions, no statement that can be checked is wrong, and all 856 `[#N]` links in the stored summaries of real sessions open the right message.
+- `bench/fit.py` counts what is left after five compactions in a row, next to other versions. `bench/chain.py` compares three compactions with one: the goal and every log line are the same. With `--before` it measures the first compaction after an upgrade.
+- A local model that answered 378 questions about six real sessions after two to four compactions got 230 right with 0.6.0 and 220 with 0.5.0. With six sessions that shows no loss, not a gain (p = 0.08).
+- `bench/background.py` has the notices and late exits: of 38 statements the transcripts do not support, 0.6.0 makes none (0.5.0: 6, 0.4.5: 26).
+- `bench/focus.py` is gone. What it measured is a test.
+- Tested with 795 tests on Hermes v0.21.7 and 19 later releases up to v1.0.8.
+- A summary takes about twice as long to write as with 0.5.0, 1 to 10 ms for most sessions. A whole compaction stays at a few hundredths of a second.
+
 ## 0.5.0
 
 Built on Hermes v0.23.6, brought to Hermes v1.0.6 and checked on v1.0.7. Hermes v0.23.3 to v0.23.6 changed how a compaction and the time between compactions work, and three of those changes reached the plugin.

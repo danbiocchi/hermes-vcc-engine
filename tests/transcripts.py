@@ -21,7 +21,7 @@ def assistant(text: str = "", calls: list[dict[str, Any]] | None = None, row: in
     return msg
 
 
-def call(call_id: str, name: str, **args: Any) -> dict[str, Any]:
+def call(call_id: str, name: str, /, **args: Any) -> dict[str, Any]:
     return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
 
 

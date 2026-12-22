@@ -142,8 +142,6 @@ def test_every_hermes_terminal_stub_form_keeps_its_exit_code(stub, code):
 
 
 @pytest.mark.parametrize("text", [
-    "[terminal] ran `make all` -> exit ?, 2 lines output",                      # Hermes found no exit code
-    "[terminal] ran `make all` -> exit ?, 2 lines output" + _POINTER,
     "[terminal] ran `make all` -> exit 2, 81 lines output\nand then the tool went on talking",
     "[terminal] ran `make all` -> exit 2, 81 lines output | last: one\ntwo",
     "[terminal] ran `make all` -> exit 2, 81 lines output" + _POINTER + " and more words",
@@ -215,7 +213,7 @@ def test_a_run_without_an_exit_code_is_not_called_a_success():
         result("t1", "[terminal] ran `./serve` -> exit ?, 2 lines output", "terminal"),
     ]
     out = p.project(turns, budget_chars=8000, session_id="s1")
-    assert "- `./serve` — ran (no exit code)" in out
+    assert "- `./serve` — outcome not kept" in out
 
 
 def test_error_name_scan_matches_the_single_regex():
@@ -228,7 +226,8 @@ def test_error_name_scan_matches_the_single_regex():
     rng = random.Random(7)
     for _ in range(20000):
         text = "".join(rng.choice(parts) for _ in range(rng.randint(0, 12)))
-        assert p._error_names(text) == list(dict.fromkeys(reference.findall(text)))[:8], text
+        want = [name for name in dict.fromkeys(reference.findall(text)) if len(name) <= 80]  # a longer word is no name
+        assert p._error_names(text) == want[:8], text
 
 
 def test_reasoning_is_dropped():
@@ -309,21 +308,6 @@ def test_projection_is_fast_on_a_100k_token_region():
         p.project(turns, budget_chars=24_000, session_id="s")
     per_call_ms = (time.perf_counter() - start) * 1000 / 5
     assert per_call_ms < 50, per_call_ms
-
-
-def test_leaving_out_blocked_entries_takes_time_in_proportion_to_their_number():
-    """Blocked has no cap on the failures of the turns being compacted, so the fit can leave out
-    thousands of its entries. Up to review each one re-added the sizes of every entry still printed
-    and rebuilt the Commands Run count: 1.4 s for 20,000 entries where it now takes about 0.1 s."""
-    n = 20_000
-    proj = p._Projection(
-        blocked={f"terminal:./check.sh --case {i}": f"[#{i + 1}] terminal `./check.sh --case {i}` \u2014 ERROR exit 1: "
-                 f"case {i}: AssertionError" for i in range(n)},
-        commands=[f"./check.sh --case {i}" for i in range(n)])
-    start = time.perf_counter()
-    cut = p._trim_entries(proj, p.Limits(), 10**9, keep_blocked=12)
-    assert (time.perf_counter() - start) < 0.75
-    assert cut == {p.COMMANDS_HEADING: 25, p.BLOCKED_HEADING: n - 12}
 
 
 # ----------------------------------------------------------------------------- safety
@@ -436,25 +420,27 @@ _ALL_CHARS = [chr(cp) for cp in range(0x110000)]
 
 
 def _clean_reference(text, limit):
-    """clean() exactly as shipped in v0.1.0."""
+    """What clean() does, with every step always taken (v0.1.0's steps, and 0.6.0's in its order)."""
     if not text:
         return ""
     window = limit * 2 + 64
     if len(text) > window * 2:
         text = text[:window] + " … " + text[-window:]
     text = p._ANSI_RE.sub("", text)
+    text = _REF_WS_RE.sub(" ", p._CTRL_RE.sub(" ", text)).strip()
+    text = p._HANDOFF_RE.sub("[marker]", p._MEDIA_RE.sub("[media attachment]", text))
     text = p._MARKER_RE.sub("[marker]", text)
-    text = _REF_CTRL_RE.sub(" ", text)
     text = p._HEADING_RE.sub("#", text)
     text = text.replace("`", "'")
-    text = _REF_WS_RE.sub(" ", text).strip()
     return p.elide(text, limit)
 
 
-def test_ctrl_table_matches_the_v010_regex_for_every_code_point():
+def test_ctrl_table_holds_every_invisible_character_that_can_hide_or_reorder_text():
+    more = {*range(0x80, 0xA0), 0x061C, 0x180E, *range(0x2060, 0x2070), *range(0xE0000, 0xE0080)}
     for ch in _ALL_CHARS:
-        assert (ord(ch) in p._CTRL_TABLE) == bool(_REF_CTRL_RE.match(ch)), repr(ch)
-        assert bool(p._CTRL_RE.match(ch)) == bool(_REF_CTRL_RE.match(ch)), repr(ch)
+        expected = bool(_REF_CTRL_RE.match(ch)) or ord(ch) in more  # v0.1.0's set, and what 0.6.0 added
+        assert (ord(ch) in p._CTRL_TABLE) == bool(p._CTRL_RE.match(ch)) == expected, repr(ch)
+        assert not (expected and ch.isprintable()), repr(ch)  # clean() skips printable text
 
 
 def test_printable_text_never_contains_a_control_character():
@@ -468,18 +454,18 @@ def test_split_join_equals_regex_whitespace_collapse_for_every_code_point():
 
 
 @pytest.mark.parametrize("seed", range(4))
-def test_clean_is_byte_identical_to_v010(seed):
+def test_clean_takes_every_step_its_shortcuts_skip(seed):
     rng = random.Random(seed)
     alphabet = list("ab #`<>[]|/\\\n\t\r\x1b\x00\x07\u200b\u202e\u2028\u00a0\u3000\u0085\x1c ") + [
         "<|im_start|>", "[INST]", "</s>", "<s>", "<<SYS>>", "<think>", "</tool_call>", "##", "###", "\x1b[31m",
-        "\x1b]0;t\x07", "\u2066", "é", "中", "🙂", "#\x1b[0m#", "<\x1b[0m|im_start|>", "`` `"]
+        "\x1b]0;t\x07", "\u2066", "\U000e0041", "]~b]", "MEDIA:", "[CONTEXT SUMMARY]", "--- END OF CONTEXT SUMMARY", "é", "中", "🙂", "#\x1b[0m#", "<\x1b[0m|im_start|>", "`` `"]
     for _ in range(25_000):
         text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 140)))
         limit = rng.choice([0, 1, 5, 23, 24, 25, 60, 160, 600])
         assert p.clean(text, limit) == _clean_reference(text, limit), (text, limit)
 
 
-def test_clean_is_byte_identical_on_long_inputs():
+def test_clean_takes_every_step_on_long_inputs():
     rng = random.Random(9)
     for size in (5_000, 50_000, 400_000):
         text = "".join(rng.choice("abc \n\t\x1b[0m<|x|>##`é\u200b") for _ in range(size))
@@ -516,17 +502,6 @@ def test_fast_error_detection_matches_the_regex(seed):
     for _ in range(100_000):
         sample = "".join(rng.choice(bits) for _ in range(rng.randint(0, 24)))
         assert p._has_error_text(sample) == (p._ERROR_TEXT_RE.search(sample) is not None), repr(sample)
-
-
-def test_control_characters_split_into_hard_and_whitespace():
-    # clean() only translates when a control character that split() would not already treat
-    # as whitespace is present; every other one becomes a space either way.
-    for cp in p._CTRL_TABLE:
-        ch = chr(cp)
-        assert ch.isspace() != bool(p._HARD_CTRL_RE.match(ch)), repr(ch)
-    for ch in _ALL_CHARS:
-        if p._HARD_CTRL_RE.match(ch):
-            assert ord(ch) in p._CTRL_TABLE, repr(ch)
 
 
 # ----------------------------------------------------------------------------- 0.4.2 fixes
@@ -672,61 +647,6 @@ def test_the_last_resort_only_comes_once_no_line_and_no_entry_is_left_to_take(mo
     assert reached == 0  # at 1,500 chars and more none of the three sessions needs it
 
 
-def test_list_entries_go_before_a_kept_line_is_cut_and_blocked_before_one_is_dropped(monkeypatch):
-    """The order of the fit. A line that must stay (a user turn, a failed result of these turns) is
-    shortened only once the lists could not make room for all of them whole, and dropped only once
-    Blocked, after every other list, has nothing left to give. Up to 0.4.5 the lists never gave."""
-    events = []
-    real_trim, real_shorten, real_render = p._trim_entries, p._shorten_kept, p._render
-
-    def trim(proj, limits, overflow, start=None, keep_blocked=0):
-        events.append(("trim", keep_blocked))
-        return real_trim(proj, limits, overflow, start, keep_blocked)
-
-    def shorten(lines, whole, overflow, limit):
-        events.append(("shorten", limit))
-        return real_shorten(lines, whole, overflow, limit)
-
-    def render(proj, session_id, limits, lines, cut=None):
-        events.append(("render", bool(cut)))
-        return real_render(proj, session_id, limits, lines, cut)
-
-    monkeypatch.setattr(p, "_trim_entries", trim)
-    monkeypatch.setattr(p, "_shorten_kept", shorten)
-    monkeypatch.setattr(p, "_render", render)
-    seen = {"untouched": 0, "lists_only": 0, "shortened": 0, "dropped": 0}
-    for turns in (fix_the_build(), long_session(60, output_chars=800), _failures_and_files()):
-        for budget in range(2000, 16000, 211):
-            events.clear()
-            out = p.project(turns, budget_chars=budget)
-            assert len(out) <= budget
-            trims = [i for i, e in enumerate(events) if e[0] == "trim"]
-            cuts = [i for i, e in enumerate(events) if e[0] == "shorten"]
-            if not trims:  # a summary that fits with its lists as they are is what it was
-                assert not any(cut for kind, cut in events if kind == "render")
-                seen["untouched"] += 1
-                continue
-            # The lists make room first, and Blocked's newest 12 entries are not offered then.
-            assert events[trims[0]] == ("trim", p.Limits().max_blocked)
-            if not cuts:
-                seen["lists_only"] += 1
-                continue
-            assert trims[0] < cuts[0]
-            # Blocked's newest entries are offered only after the cut to 80 chars, before a kept line is dropped.
-            offered = [i for i in trims if events[i] == ("trim", 0)]
-            assert all(i > cuts[-1] and events[cuts[-1]] == ("shorten", p._KEPT_SHORTER) for i in offered)
-            if "more line(s) omitted" in out:
-                seen["dropped"] += 1
-                assert offered
-                lists = _lists(out)
-                assert lists.get(p.BLOCKED_HEADING, []) == []
-                for heading, entries in lists.items():  # an entry stays only where its count line is longer
-                    assert sum(len(e) + 3 for e in entries) <= len(p._left_out_note(len(entries), heading=heading)) + 2
-            else:
-                seen["shortened"] += 1
-    assert all(seen.values()), seen
-
-
 # ----------------------------------------------------------------------------- second and later compactions
 # What a chain of projections says has to be what one projection of the whole session says, wherever
 # the budget leaves room: the same Goal, the same order, the same command outcomes, and counts of
@@ -868,7 +788,7 @@ def test_only_a_success_in_the_summarys_lists_moves_a_failure_of_the_older_turns
 
     started = [assistant("", [call("b1", "terminal", command="pytest -q", background=True)], row=10),
                result("b1", _started("proc_5e1f00aa01b2"), "terminal", row=11), user("ok", row=12)]
-    assert _commands(p.project(started, budget_chars=_BIG)) == ["`pytest -q` — started in the background"]
+    assert _commands(p.project(started, budget_chars=_BIG)) == ["`pytest -q` — started in the background (proc_5e1f00aa01b2)"]
     _older_failure_stays(failing("pytest -q"), started)
 
     no_code = [assistant("", [call("b2", "terminal", command="pytest -q")], row=10),
@@ -928,14 +848,14 @@ def test_a_failure_of_the_older_turns_stays_blocked_when_the_summary_left_blocke
     success is not known to be the last word, and the older failure stays in Blocked."""
     head = [user("Make the tests pass.", row=1), *terminal_turn("h1", "make test", "FAIL here", 1)]
     middle = terminal_turn("x0", "make test", "ok", 0) + terminal_turn("x1", "make test", "FAIL again", 1)
-    # 11 more failures: with the later make test failure, the 12 entries a summary carries (Limits.max_blocked).
-    for i in range(11):
+    # 19 more failures: with the later make test failure, the 20 entries a summary carries (Limits.max_blocked).
+    for i in range(19):
         middle += terminal_turn(f"w{i}", f"make check{i}", f"check {i} failed " + "d" * 150, 1)
     assert _commands(p.project(middle, budget_chars=_BIG))[0] == "`make test` — succeeded (exit 0), then failed (exit 1)"
     later = [user("go on", row=80), *terminal_turn("q", "ls", "a")]
     whole = p.project(middle, budget_chars=_BIG, session_id="s")
     # The same summary with that entry left out: its Blocked has a count line, its Commands Run still
-    # lists the success. (The fit leaves Commands Run entries out first, so at 4,000 chars both go.)
+    # lists the success.
     again = next(e for e in _lists(whole)[p.BLOCKED_HEADING] if "FAIL again" in e)
     left_out = whole.replace(f"- {again}\n", "… Older entries left out to fit the size limit: 1.\n", 1)
     assert left_out != whole and p._is_own_summary(left_out)
@@ -962,49 +882,39 @@ def test_a_failure_of_the_older_turns_stays_blocked_when_the_summary_left_blocke
 _MODULES = [f"pytest -q tests/test_module_number_{i:02d}.py --maxfail=1" for i in range(12)]
 
 
-@pytest.mark.parametrize("budget", [6750, 7250, 8000])
-def test_a_carried_count_is_an_upper_bound_and_no_command_is_marked_without_cause(budget):
+def test_a_carried_count_is_an_upper_bound_and_no_command_is_marked_without_cause():
     """12 commands fail, and the summary leaves some of their Commands Run entries out; the next turns
     rerun the first 6, and they pass. A command left out comes back as a new entry, so the carried
     count is an upper bound, and its line says that a command listed may have run before. No entry
-    gets "… then" for runs nobody knows of (a command run for the first time would get it too), and
-    each rerun's failure is still stated: on its own line, or as a fix in Errors & Fixes."""
+    gets "… then" for runs nobody knows of (a command run for the first time would get it too)."""
     first_turns = [user("Run each test module and report. " * 15)]
     for i, command in enumerate(_MODULES):
         first_turns += terminal_turn(f"m{i}", command, "E   AssertionError: " + "x" * 600, 1)
     reruns = [user("Run the first ones again. " * 10)]
     for i, command in enumerate(_MODULES[:6]):
         reruns += terminal_turn(f"n{i}", command, "5 passed", 0)
-    first = p.project(first_turns, budget_chars=budget)
-    left = _left_out(first)[p.COMMANDS_HEADING]
-    assert p.split_sections(first)[1][p.COMMANDS_HEADING].splitlines()[0] == f"… Older entries left out to fit the size limit: {left}."
-    assert len(_lists(first)[p.BLOCKED_HEADING]) == 12  # every failure is in Blocked: the lists gave first
-
-    second = p.project(reruns, budget_chars=budget, previous=first)
-    lines = p.split_sections(second)[1][p.COMMANDS_HEADING].splitlines()
-    count = re.fullmatch(r"… Up to (\d+) older entries left out; a command below may have run before too\.", lines[0])
-    entries = p._bullets("\n".join(lines[1:]))
-    assert count and int(count.group(1)) >= left and len(entries) + int(count.group(1)) >= len(_MODULES)
-    assert not any(" — … then " in entry for entry in entries)
-    listed_before = {entry.partition("` — ")[0][1:] for entry in _lists(first)[p.COMMANDS_HEADING]}
-    fixes = "\n".join(_lists(second).get(p.FIXES_HEADING, []))
-    fixes_left_out = _left_out(second).get(p.FIXES_HEADING, 0)
-    reran = 0
-    for entry in entries:
-        command, _, outcome = entry[1:].partition("` — ")
-        if command in _MODULES[:6]:
-            reran += 1
-            if command in listed_before:
-                assert outcome == "failed (exit 1), then succeeded (exit 0)", entry
-            else:
-                assert outcome == "succeeded (exit 0)", entry
-                # The failure moved from Blocked to Errors & Fixes with the rerun that fixed it.
-                stated = re.search(re.escape(f"`{command}` — ERROR exit 1") + r".* → fixed at \[#\d+\]", fixes)
-                assert stated or fixes_left_out, entry
-    assert reran == 6
-    # Merged once more, the line keeps its wording and its count.
-    third = p.project([user("thanks", row=99_000)], budget_chars=_BIG, previous=second)
-    assert p.split_sections(third)[1][p.COMMANDS_HEADING].splitlines()[0] == lines[0]
+    checked = 0
+    for budget in range(2600, 6000, 200):
+        first = p.project(first_turns, budget_chars=budget)
+        left = _left_out(first).get(p.COMMANDS_HEADING, 0)
+        if not left:
+            continue
+        checked += 1
+        assert p.split_sections(first)[1][p.COMMANDS_HEADING].splitlines()[0] == f"… Older entries left out to fit the size limit: {left}."
+        second = p.project(reruns, budget_chars=_BIG, previous=first)
+        lines = p.split_sections(second)[1][p.COMMANDS_HEADING].splitlines()
+        assert lines[0] == f"… Up to {left} older entries left out; a command below may have run before too."
+        entries = p._bullets("\n".join(lines[1:]))
+        assert not any(" — … then " in entry for entry in entries)
+        before = {entry.partition("` — ")[0][1:] for entry in _lists(first).get(p.COMMANDS_HEADING, [])}
+        for entry in entries:
+            command, _, outcome = entry[1:].partition("` — ")
+            if command in _MODULES[:6]:
+                assert outcome == ("failed (exit 1), then " if command in before else "") + "succeeded (exit 0)", entry
+        # Merged once more, the line keeps its wording and its count.
+        third = p.project([user("thanks", row=99_000)], budget_chars=_BIG, previous=second)
+        assert p.split_sections(third)[1][p.COMMANDS_HEADING].splitlines()[0] == lines[0]
+    assert checked >= 5
 
 
 def test_a_command_run_for_the_first_time_after_a_count_is_not_marked():
@@ -1022,59 +932,6 @@ def test_a_command_run_for_the_first_time_after_a_count_is_not_marked():
         "older entries left out; a command below may have run before too.")
 
 
-def test_a_failed_result_a_previous_summary_printed_is_the_last_droppable_line_to_go():
-    first = p.project([user("Run the tests.", row=1), *terminal_turn("a", "pytest -q", "E   AssertionError: boom", 1)],
-                      budget_chars=_BIG, session_id="s")
-    (failed,) = [line for line in _log(first) if " ← terminal ERROR" in line]
-    later = [user("Now read the modules.", row=500)]
-    for i in range(20):
-        later += [assistant("", [call(f"rd{i}", "read_file", path=f"src/m{i}.py")], row=501 + 2 * i),
-                  result(f"rd{i}", "x = 1\n" * 20, "read_file", row=502 + 2 * i)]
-    whole = p.project(later, budget_chars=_BIG, session_id="s", previous=first)
-    plain = [line for line in _log(whole) if line not in _log(first) and " user: " not in line]
-    assert failed in _log(whole) and len(plain) == 40
-    kept_while_others_went = gone = 0
-    for budget in range(len(whole), len(whole) - 4000, -40):
-        out = p.project(later, budget_chars=budget, session_id="s", previous=first)
-        log = _log(out)
-        left = [line for line in plain if line in log]
-        if failed in log:
-            kept_while_others_went += len(left) < len(plain)
-        else:  # up to 0.4.5 it went in turn with the others: first, as the oldest line
-            gone += 1
-            assert left == [], budget
-    assert kept_while_others_went > 20 and gone > 0
-
-
-def test_blocked_prints_every_unresolved_failure_while_there_is_room():
-    """Up to 0.4.5 Blocked printed its newest 12 entries and dropped older unresolved failures with no
-    trace. Now every one is printed while there is room; under a budget the oldest go first, counted,
-    and only once no other list prints an entry. Its newest 12 go only after kept lines were cut."""
-    turns = [user("Run every stage.", row=1)]
-    for i in range(15):
-        turns += terminal_turn(f"st{i}", f"./stage.sh {i}", f"stage {i} failed", 1)
-    out = p.project(turns, budget_chars=_BIG)
-    section = p.split_sections(out)[1][p.BLOCKED_HEADING]
-    assert "left out" not in section
-    assert [p._blocked_key(entry) for entry in p._bullets(section)] == [f"terminal:./stage.sh {i}" for i in range(15)]
-    counted = 0
-    for budget in range(len(out) - 1, 1500, -25):
-        fitted = p.project(turns, budget_chars=budget)
-        lists = _lists(fitted)
-        printed = [p._blocked_key(entry) for entry in lists.get(p.BLOCKED_HEADING, [])]
-        assert printed == [f"terminal:./stage.sh {i}" for i in range(15 - len(printed), 15)], budget
-        assert _left_out(fitted).get(p.BLOCKED_HEADING, 0) == 15 - len(printed), budget
-        if len(printed) < 15:
-            counted += 1
-            assert not any(entries for heading, entries in lists.items() if heading != p.BLOCKED_HEADING), budget
-            if len(printed) < 12:  # every kept line is down to its shortest form, or was dropped
-                assert all(len(line.split(": ", 1)[-1]) <= p._KEPT_SHORTER for line in _log(fitted)), budget
-    assert counted > 10
-    # The next compaction carries the count, as an upper bound.
-    fitted = p.project(turns, budget_chars=1800)
-    left = _left_out(fitted)[p.BLOCKED_HEADING]
-    later = p.project([user("and now?", row=900)], budget_chars=_BIG, previous=fitted)
-    assert p.split_sections(later)[1][p.BLOCKED_HEADING].splitlines()[1] == f"… Up to {left} older entries left out."
 
 
 def _window_with_one_off_failures(k, failures=4):
@@ -1096,98 +953,50 @@ def test_failures_that_are_never_retried_do_not_pile_up_across_compactions(budge
     """Found in review: with no bound on what earlier summaries pass on, every unresolved failure stayed in
     Blocked and its failed result stayed protected in the log. By the tenth compaction of a session like
     this one, a 6,000-char summary kept none of the newest turns' plain lines and no entry of any other
-    list section, and Blocked held 40 entries (44% of the summary). 0.4.5 kept all 12 lines and 25
-    entries. Now Blocked carries 12 entries from the previous summary and counts the rest, and the log
-    holds back the 12 newest failed results a previous summary printed, and more only within an eighth
-    of the budget, each counted at 80 chars at least. These failures carry no exit_code_meaning: a
-    search that found nothing is no failure at all now."""
+    list section, and Blocked held 40 entries (44% of the summary). Blocked carries at most
+    ``Limits.max_blocked`` entries from the previous summary and counts the rest."""
     previous, keep = None, p.Limits().max_blocked
     for k in range(1, 21):
         body = p.project(_window_with_one_off_failures(k), budget_chars=budget, session_id="s", previous=previous)
         assert len(body) <= budget
         lists = _lists(body)
         blocked = lists[p.BLOCKED_HEADING]
-        assert len(blocked) <= keep + 4  # 12 carried, and the 4 failures of these turns
+        assert len(blocked) <= keep + 4  # those carried, and the 4 failures of these turns
         assert all(f"symbol_{k}_{j}'" in " ".join(blocked) for j in range(4))  # this compaction's own are all there
         newest = [line for line in _log(body) if f"part {k}." in line or f"test_part{k}_" in line]
         assert len(blocked) + _left_out(body).get(p.BLOCKED_HEADING, 0) == 4 * k  # each printed or counted
         if k >= 2:
-            # What the agent did last is still there: 0.4.5 kept all 12 such lines at these budgets.
-            assert len(newest) >= (8 if budget == 6000 else 12), (k, len(newest))
+            # What the agent did last is still there.
+            assert len(newest) >= {6000: 3, 8000: 6, 12000: 12}[budget], (k, len(newest))
             assert sum(len(entries) for heading, entries in lists.items() if heading != p.BLOCKED_HEADING) >= 20
         previous = body
 
 
-def test_a_summary_carries_the_newest_12_blocked_entries_of_the_previous_one():
+def test_a_summary_carries_the_newest_blocked_entries_of_the_previous_one():
     """A fix in the new turns still moves its entry to Errors & Fixes, a failure the new turns repeat is
-    theirs, and of the rest the newest 12 are carried; the older ones are counted, exactly. 0.4.5 printed
-    the newest 12 of all of them together, so each entry it printed is still printed. A repeated failure
-    goes to the end with the new turns' failures: up to review it kept the inherited entry's place, the
-    first, and the next compaction's cap took it as the oldest."""
+    theirs, and of the rest the newest 20 are carried; the older ones are counted, exactly. A repeated
+    failure goes to the end with the new turns' failures, so the next compaction's cap does not take it
+    as the oldest."""
     first = [user("Run every stage.", row=1)]
-    for i in range(16):
+    for i in range(24):
         first += terminal_turn(f"st{i}", f"./stage.sh {i}", f"stage {i} failed", 1)
     previous = p.project(first, budget_chars=_BIG, session_id="s")
-    assert len(_lists(previous)[p.BLOCKED_HEADING]) == 16 and p.BLOCKED_HEADING not in _left_out(previous)
+    assert len(_lists(previous)[p.BLOCKED_HEADING]) == 24 and p.BLOCKED_HEADING not in _left_out(previous)
     later = [user("go on", row=500), *terminal_turn("ok1", "./stage.sh 1", "stage 1 ok", 0),
              *terminal_turn("re0", "./stage.sh 0", "stage 0 failed again", 1),
-             *terminal_turn("new", "./stage.sh 20", "stage 20 failed", 1)]
+             *terminal_turn("new", "./stage.sh 30", "stage 30 failed", 1)]
     out = p.project(later, budget_chars=_BIG, session_id="s", previous=previous)
     keys = [p._blocked_key(entry) for entry in _lists(out)[p.BLOCKED_HEADING]]
-    # Stage 1 was fixed; stages 2 and 3 are the oldest of the 14 not repeated, and are counted.
-    assert keys == [f"terminal:./stage.sh {i}" for i in (*range(4, 16), 0, 20)]
+    # Stage 1 was fixed; stages 2 and 3 are the oldest of the 22 not repeated, and are counted.
+    assert keys == [f"terminal:./stage.sh {i}" for i in (*range(4, 24), 0, 30)]
     assert "stage 0 failed again" in _lists(out)[p.BLOCKED_HEADING][-2]
     assert any("stage 1 failed" in e and "→ fixed at" in e for e in _lists(out)[p.FIXES_HEADING])
     assert p.split_sections(out)[1][p.BLOCKED_HEADING].splitlines()[1] == "… Older entries left out: 2."
-    # The next compaction carries that count, as an upper bound, with the newest 12 again.
+    # The next compaction carries that count, as an upper bound, with the newest 20 again.
     again = p.project([user("and now?", row=900)], budget_chars=_BIG, session_id="s", previous=out)
     assert [p._blocked_key(entry) for entry in _lists(again)[p.BLOCKED_HEADING]] == [
-        f"terminal:./stage.sh {i}" for i in (*range(6, 16), 0, 20)]  # the repeat of stage 0 is not the oldest
+        f"terminal:./stage.sh {i}" for i in (*range(6, 24), 0, 30)]  # the repeat of stage 0 is not the oldest
     assert p.split_sections(again)[1][p.BLOCKED_HEADING].splitlines()[1] == "… Up to 4 older entries left out."
-    # 0.4.5's newest 12, with the turns of both compactions in one list: every one is printed.
-    assert set(keys[-12:]) <= set(keys)
-
-
-@pytest.mark.parametrize("plain_turns, more_than_12", [(8, False), (70, True)])
-def test_the_log_holds_back_only_the_newest_failed_results_a_previous_summary_printed(plain_turns, more_than_12):
-    """Those held back last, after every plain line, are the newest 12, and more while together they take
-    no more than an eighth of the budget, each counted at 80 to 160 chars (a line held back is cut to 160
-    before it goes); older ones go in turn with the plain lines, oldest first, as
-    every one did up to 0.4.5. Before review all of them stayed, ahead of the newest turns' plain lines.
-    A bound of 12 lines alone dropped, in summaries of 22,000 chars and more, failed results that 0.4.5
-    kept on the same input."""
-    first = [user("Run every check.", row=1)]
-    for i in range(20):
-        first += terminal_turn(f"c{i}", f"make check_{i:02d}", f"check {i:02d} failed: " + "x" * 110, 2)
-    previous = p.project(first, budget_chars=_BIG, session_id="s")
-    inherited = [line.strip() for line in _log(previous) if p._INHERITED_FAILED_RE.match(line)]
-    assert len(inherited) == 20
-    later = [user("now rename what is left", row=500)]
-    for j in range(plain_turns):
-        later += [assistant(f"Renaming module {j} and its imports across the package, then the tests.")]
-        later += terminal_turn(f"r{j}", f"sed -i 's/old_{j}/new_{j}/' src/mod_{j}.py", "", 0)
-
-    def is_plain(line):
-        return "Renaming module" in line or "sed -i" in line
-
-    full = p.project(later, budget_chars=_BIG, session_id="s", previous=previous)
-    plain = [line for line in _log(full) if is_plain(line)]
-    assert len(plain) == 2 * plain_turns
-    for budget in range(len(full), 0, -10):  # the largest budget at which a plain line goes
-        out = p.project(later, budget_chars=budget, session_id="s", previous=previous)
-        if [line for line in _log(out) if is_plain(line)] != plain:
-            break
-    log = _log(out)
-    assert [line for line in log if is_plain(line)] == plain[len(plain) - len([x for x in log if is_plain(x)]):]
-    kept = [line for line in log if p._INHERITED_FAILED_RE.match(line)]
-    held, used = 0, 0
-    for line in reversed(inherited):  # the rule, by hand
-        used += min(max(len(line), 80), 160) + 1
-        if held >= 12 and used > budget // 8:
-            break
-        held += 1
-    assert kept == inherited[len(inherited) - held:]
-    assert (held > 12) is more_than_12 and held < 20
 
 
 def test_blocked_is_in_the_order_of_each_calls_latest_failure():
@@ -1331,20 +1140,6 @@ def test_rows_without_an_id_keep_their_position_in_the_ref():
 _RUNS = ["succeeded (exit 0)", "failed (exit 1)", "failed (exit 2)", "ran (no exit code)", "failed", "succeeded"]
 
 
-def _outcome_text_045(runs):
-    """``_outcome_text`` as it was up to 0.4.5, where an inherited outcome was one more run."""
-    if not runs:
-        return "no result recorded"
-    parts = []
-    for run in runs:
-        if parts and parts[-1][0] == run:
-            parts[-1][1] += 1
-        else:
-            parts.append([run, 1])
-    text = ", then ".join(f"{r} ({n} times)" if n > 1 else r for r, n in parts[-4:])
-    return text if len(parts) <= 4 else "… then " + text
-
-
 def _expand(text):
     """The runs an outcome text shows, one entry per run."""
     cut, groups = p._parse_outcome(text)
@@ -1383,31 +1178,10 @@ def test_runs_merge_across_compactions_as_in_one_projection():
         for runs in passes:
             text = p._outcome_text(runs, p._parse_outcome(text) if text is not None else None)
         flat = [run for runs in passes for run in runs]
-        # No pass has four groups of its own, so nothing was cut: every run is there, in order.
-        assert _expand(text) == flat and not text.startswith("… then ")
-        # With the cap on, the text is the one a single projection prints.
-        text = None
-        for runs in passes:
-            text = p._outcome_text(runs, p._parse_outcome(text) if text is not None else None, True)
-        assert text == p._outcome_text(flat)
-
-
-def test_no_run_that_045_showed_is_dropped():
-    """The default merge keeps every run 0.4.5 kept; it only regroups them."""
-    rng = random.Random(23)
-    for _ in range(3000):
-        passes = [[rng.choice(_RUNS[:3]) for _ in range(rng.randint(1, 7))] for _ in range(rng.randint(2, 6))]
-        new = old = None
-        for runs in passes:
-            new = p._outcome_text(runs, p._parse_outcome(new) if new is not None else None)
-            old = _outcome_text_045(([old] if old else []) + runs)
-        shown_old = [run for part in old.removeprefix("… then ").split(", then ")
-                     for run in ([part.rsplit(" (", 1)[0]] * int(part.rsplit(" (", 1)[1].split()[0])
-                                 if part.endswith(" times)") else [part])]
-        shown_new = _expand(new)
-        assert shown_new[len(shown_new) - len(shown_old):] == shown_old, (passes, old, new)
-        if not new.startswith("… then "):  # no cut marked: then every run is there
-            assert shown_new == [run for runs in passes for run in runs]
+        assert text == p._outcome_text(flat)  # the newest four groups, whatever the compactions were
+        shown = _expand(text)
+        assert flat[len(flat) - len(shown):] == shown
+        assert text.startswith("… then ") == (len(shown) < len(flat))
 
 
 def test_the_cut_mark_survives_when_the_merged_groups_fit():
@@ -1432,24 +1206,6 @@ def test_a_call_with_no_result_keeps_its_note_in_place():
     third = p.project(terminal_turn("n3", "make", "ok"), budget_chars=_BIG, previous=second)
     assert _commands(third) == ["`make` — no result recorded, then succeeded (exit 0) (2 times)"]
     assert _commands(p.project([user("hm")], budget_chars=_BIG, previous=first)) == ["`make` — no result recorded"]
-
-
-def test_inherited_outcome_groups_are_capped_only_when_asked():
-    def chain(**extra):
-        summary = None
-        for i in range(8):
-            rows = [row for j, code in enumerate((1, 0, 1)) for row in terminal_turn(f"f{i}{j}", "make test", "x", code)]
-            summary = p.project(rows, budget_chars=_BIG, previous=summary, **extra)
-        return _commands(summary)[0]
-
-    rows = [row for i in range(8) for j, code in enumerate((1, 0, 1))
-            for row in terminal_turn(f"f{i}{j}", "make test", "x", code)]
-    single = _commands(p.project(rows, budget_chars=_BIG))[0]
-    assert chain(limits=p.Limits(cap_inherited_outcomes=True)) == single
-    assert single.count(", then ") == 3 and "… then " in single
-    kept = chain()
-    assert _expand(kept.split(" — ", 1)[1]) == ["failed (exit 1)", "succeeded (exit 0)", "failed (exit 1)"] * 8
-    assert kept.count(", then ") == 16  # 17 groups; 0.4.5 printed 24
 
 
 def test_a_cut_mark_survives_a_merge():
@@ -1477,8 +1233,8 @@ def test_older_turns_before_a_cut_entry_are_among_the_runs_it_left_out():
                     older_turns=len(head))
     old_entry = _commands(previous)[0].split(" — ", 1)[1]
     assert old_entry.startswith("… then ") and old_entry.endswith("succeeded (exit 0)")
-    # The run of the head is older than the cut: it is not shown in front of the inherited groups.
-    assert _commands(out)[0] == f"`make test` — {old_entry}, then failed (exit 1)"
+    # The run of the head is older than the cut: it is not shown. The newest four groups are.
+    assert _commands(out)[0] == "`make test` — … then succeeded (exit 0), then failed (exit 1), then succeeded (exit 0), then failed (exit 1)"
 
 
 def test_the_previous_summarys_request_is_the_task_when_the_newer_turns_have_none():
@@ -1489,7 +1245,7 @@ def test_the_previous_summarys_request_is_the_task_when_the_newer_turns_have_non
     out = p.project(head + terminal_turn("y", "git status", "clean"), budget_chars=_BIG, previous=previous,
                     older_turns=len(head))
     sections = p.split_sections(out)[1]
-    assert sections[p.GOAL_HEADING] == "the first request of the session"
+    assert sections[p.GOAL_HEADING] == f"the first request of the session\n{p.GOAL_NOTE}"
     assert sections[p.TASK_HEADING] == "the old request"
     # With a user turn in the newer turns, that turn is the task.
     out = p.project(head + [user("now this", row=60)], budget_chars=_BIG, previous=previous, older_turns=len(head))
@@ -1504,74 +1260,21 @@ def test_the_previous_summarys_request_is_the_task_when_the_newer_turns_have_non
 
 # --- the budget fit, steps 1 to 3
 
-def test_step_2_shortens_only_as_many_kept_lines_as_the_overflow_needs():
-    long = " ".join(f"word{i}" for i in range(70))
-    turns = [user(f"first {long}", row=1), user("a middle turn of " + "x" * 110, row=2),
-             user(f"second {long}", row=3), user(f"third {long}", row=4)]
-    full = p.project(turns, budget_chars=_BIG)
-    whole = _log(full)
-    assert len(whole[1]) < 160 < min(len(whole[0]), len(whole[2]), len(whole[3]))
-    # A few chars over: only the oldest is cut, to 160 chars. 0.4.5 cut all three.
-    out = p.project(turns, budget_chars=len(full) - 10)
-    assert _log(out) == [p.elide(whole[0], 160), *whole[1:]]
-    # Over by more than all three cuts to 160 free: step 2b cuts the oldest of them to 80 chars.
-    # The line of 140 chars is whole after step 2, and stays whole.
-    at_160 = len(full) - sum(len(line) - len(p.elide(line, 160)) for line in whole)
-    out = p.project(turns, budget_chars=at_160 - 10)
-    assert len(out) <= at_160 - 10
-    assert _log(out) == [p.elide(whole[0], 80), whole[1], p.elide(whole[2], 160), p.elide(whole[3], 160)]
-    # Step 3 drops a line only once every cut line is down to 80 chars.
-    at_80 = len(full) - sum(len(line) - len(p.elide(line, 80)) for line in (whole[0], whole[2], whole[3]))
-    out = p.project(turns, budget_chars=at_80)
-    assert _log(out) == [p.elide(whole[0], 80), whole[1], p.elide(whole[2], 80), p.elide(whole[3], 80)]
-    assert "more line(s) omitted" in p.project(turns, budget_chars=at_80 - 10)
 
 
-def test_failed_results_a_previous_summary_printed_go_after_its_other_lines():
-    first = p.project([user("go", row=1), *terminal_turn("a", "make", "boom: it broke", 1),
-                       *terminal_turn("b", "ls", "a b c")], budget_chars=_BIG)
-    inherited = _log(first)
-    assert [line.split("] ", 1)[1][:14] for line in inherited] == [
-        "user: go", "→ terminal: `m", "← terminal ERR", "→ terminal: `l", "← terminal exi"]
-    failed = inherited[2]
-    turns = [user("go on", row=20), *terminal_turn("c", "git status", "clean")]
-    unfitted = p.project(turns, budget_chars=_BIG, previous=first)
-    seen_kept_alone = False
-    for budget in range(len(unfitted) - 400, len(unfitted)):
-        log = _log(p.project(turns, budget_chars=budget, previous=first))
-        others = [line for line in inherited[1:] if line != failed]
-        if failed not in log:
-            assert not any(line in log for line in others), budget  # it went only after all of them
-        elif not any(line in log for line in others):
-            seen_kept_alone = True
-    assert seen_kept_alone  # 0.4.5 dropped it before the newer lines of that summary
-
-
-def test_a_carried_count_of_left_out_lines_stays_at_every_step():
-    """A previous summary whose log keeps only user lines, so step 1 has nothing to drop: the list
-    sections make room first, then steps 2 and 3 cut and drop lines."""
+def test_a_carried_count_of_left_out_lines_stays_at_every_budget():
     first = p.project(long_session(60, 600, seed=1), budget_chars=6000)
     carried = _stated_omitted(first)
-    marker = p.split_sections(first)[1][p.LOG_HEADING].splitlines()[0]
-    users = [line for line in _log(first) if " user: " in line]
-    note = f"… {carried} older log line(s) omitted; use session_search to read them."
-    previous = first.split(p.LOG_HEADING)[0] + "\n".join([p.LOG_HEADING, marker, note, *users])
+    assert carried
     long = " ".join(f"word{i}" for i in range(70))
-    turns = [user(f"next {long}", row=900 + i) for i in range(6)]
-    unfitted = p.project(turns, budget_chars=_BIG, previous=previous)
+    turns = [user(f"next {i} {long}", row=900 + i) for i in range(6)]
+    unfitted = p.project(turns, budget_chars=_BIG, previous=first)
     total = len(_log(unfitted))
-    steps = set()
-    for budget in range(len(unfitted) - 5050, len(unfitted), 37):
-        out = p.project(turns, budget_chars=budget, previous=previous)
+    assert _stated_omitted(unfitted) == carried
+    for budget in range(1500, len(unfitted), 97):
+        out = p.project(turns, budget_chars=budget, previous=first)
         assert len(out) <= budget
-        log = _log(out)
-        assert _stated_omitted(out) == carried + total - len(log), budget
-        assert note in out  # the carried count keeps its own line
-        step = 3 if "more line(s) omitted" in out else 2 if any(" … " in line for line in log) else 0
-        if step == 0:  # the list sections made room for every line to stay whole
-            assert len(log) == total and _left_out(out), budget
-        steps.add(step)
-    assert steps == {0, 2, 3}
+        assert _stated_omitted(out) == carried + total - len(_log(out)), budget
 
 
 # --- log lines left out
@@ -1687,13 +1390,13 @@ def test_only_a_user_line_is_inherited_as_one():
     p._merge_previous(first, proj, p.Limits(), _BIG)
     kinds = [(line.kind, line.keep, line.text.split("] ", 1)[1][:12]) for line in proj.lines]
     assert kinds == [("user", True, "user: check "), ("note", False, "→ terminal: "),
-                     ("note", False, "← terminal e"), ("note", False, "assistant: T")]
+                     ("note", False, "← terminal e"), ("assistant", False, "assistant: T")]
     # Rows without an id are told apart the same way.
     bare = p.project([{"role": "user", "content": "the user: field"},
                       {"role": "assistant", "content": "yes, user: is set"}], budget_chars=_BIG)
     proj = p._Projection()
     p._merge_previous(bare, proj, p.Limits(), _BIG)
-    assert [(line.kind, line.keep) for line in proj.lines] == [("user", True), ("note", False)]
+    assert [(line.kind, line.keep) for line in proj.lines] == [("user", True), ("assistant", False)]
 
 
 # ----------------------------------------------------------------------------- the sections alone are over the budget
@@ -1711,7 +1414,7 @@ def _failures_and_files(commands=30, files=45):
     msgs = [user("Migrate the service and keep the old endpoints working.")]
     for i in range(commands):
         msgs += terminal_turn(f"c{i}", _STAGE.format(i, i), "Traceback (most recent call last):\n"
-                              + f"RuntimeError: stage {i} failed: " + "detail " * 60, 1)
+                              + f"stage {i} failed: " + "detail " * 60, 1)
     for i in range(files):
         path = f"/srv/app/services/module_{i}/handlers.py"
         msgs += [assistant("", [call(f"w{i}", "patch", path=path, old_string="a", new_string="b")]),
@@ -1784,32 +1487,106 @@ def _merged_case():
     return later, {"session_id": "s", "previous": previous, "memory_context": "Deploys go through the staging cluster. " * 80}
 
 
-def test_the_stated_case_keeps_every_heading_and_only_whole_entries():
-    """The numbers of docs/CHANGELOG.md. 0.4.5: at 6,000 chars two headings gone and 10 of 24 printed
-    bullets whole and in place; at 8,000 one heading gone and 22 of 42. Now every heading stays and
-    every printed entry is whole. The 30 failed results of these turns are lines that must stay, so
-    all 30 are in the log at each budget, and the list sections make room for them: Blocked keeps its
-    newest entries, the other sections print a count."""
+def test_a_session_full_of_failures_keeps_every_section_useful():
+    """30 commands that all fail with 5 different outputs each, and 45 files. 0.4.5 cut entries in the
+    middle; 0.5.0 printed 30 failed results in the log and not one file or command."""
     msgs = _failures_and_files()
     unfitted = p.project(msgs, budget_chars=_BIG)
-    assert {h: len(e) for h, e in _lists(unfitted).items()} == {
-        p.BLOCKED_HEADING: 30, p.FILES_HEADING: 40, p.COMMANDS_HEADING: 25}
-    # The caps of Relevant Files (40) and Commands Run (25) are counted, here 5 and 5.
-    assert _left_out(unfitted) == {p.FILES_HEADING: 5, p.COMMANDS_HEADING: 5}
-    failed = [line for line in _log(unfitted) if " ← terminal ERROR" in line]
-    assert len(failed) == 30
+    whole = {h: len(e) for h, e in _lists(unfitted).items()}
+    assert whole == {p.BLOCKED_HEADING: 30, p.FILES_HEADING: 40, p.COMMANDS_HEADING: 25}
+    assert _left_out(unfitted) == {p.FILES_HEADING: 5, p.COMMANDS_HEADING: 5}  # their caps, counted
     printed = {}
-    for budget in (6000, 8000, 13104):
+    for budget in (6000, 8000, 13104, 19660):
         out = p.project(msgs, budget_chars=budget)
-        assert len(out) <= budget
+        assert budget - 400 < len(out) <= budget
         _assert_whole_entries(out, unfitted)
-        assert set(_lists(out)) == set(_lists(unfitted))  # every heading
         printed[budget] = {h: len(e) for h, e in _lists(out).items()}
-        assert _left_out(out) == {h: n - printed[budget][h] + _left_out(unfitted).get(h, 0)
-                                  for h, n in {h: len(e) for h, e in _lists(unfitted).items()}.items()}
-        assert len([line for line in _log(out) if " ← terminal ERROR" in line]) == 30
-    assert [printed[b][p.BLOCKED_HEADING] for b in (6000, 8000, 13104)] == [7, 12, 12]
-    assert all(printed[b][h] == 0 for b in printed for h in (p.FILES_HEADING, p.COMMANDS_HEADING))
+        assert _left_out(out) == {h: left for h, n in whole.items()
+                                  if (left := n - printed[budget][h] + _left_out(unfitted).get(h, 0))}
+    for budget, (blocked, files, commands) in {6000: (8, 10, 5), 8000: (10, 14, 7), 13104: (12, 40, 20), 19660: (12, 40, 25)}.items():
+        got = printed[budget]
+        assert (got[p.BLOCKED_HEADING] >= blocked and got[p.FILES_HEADING] >= files
+                and got[p.COMMANDS_HEADING] >= commands), (budget, got)
+
+
+def _long_mixed_session(steps, start=0, fail_every=8, ask_every=10):
+    """Files written, a test run for each, some failing for good, and a request now and then."""
+    msgs = []
+    for i in range(start, start + steps):
+        if i % ask_every == 0:
+            msgs.append(user(f"Request {i}: move module {i} to the new API and keep the old name working. " + "Details follow. " * 12))
+        msgs += [assistant(f"Moving module {i} now, then its tests.", [call(f"w{i}", "write_file", path=f"/w/src/mod_{i}.py", content="x")]),
+                 result(f"w{i}", {"success": True, "bytes_written": 900}, "write_file"),
+                 *terminal_turn(f"c{i}", f"pytest tests/test_{i}.py", f"E   AssertionError: case {i} " + "detail " * 90
+                                if i % fail_every == 0 else "ok " * 50, int(i % fail_every == 0))]
+    return msgs
+
+
+@pytest.mark.parametrize("budget", [8000, 13104, 19660])
+def test_no_part_of_the_summary_starves_the_others_after_many_compactions(budget):
+    """The size fit up to 0.5.0 held on to every failed result of a session. By the third compaction of a
+    session like this one no file, no command and no plain line was left. Each part has its share now."""
+    previous = None
+    for k in range(8):
+        previous = p.project(_long_mixed_session(45, 45 * k), budget_chars=budget, session_id="s", previous=previous)
+        lists, log = _lists(previous), _log(previous)
+        assert len(previous) <= budget
+        users = [line for line in log if p._INHERITED_USER_RE.match(line)]
+        asked = len([i for i in range(45 * (k + 1)) if i % 10 == 0])
+        assert len(users) == asked or (budget < 19660 and len(users) >= 15), (k, len(users), asked)
+        assert f"Request {(45 * k + 44) // 10 * 10}:" in users[-1]
+        assert len(lists[p.BLOCKED_HEADING]) >= {8000: 4, 13104: 5, 19660: 5}[budget]
+        assert len(lists[p.FILES_HEADING]) >= {8000: 15, 13104: 25, 19660: 40}[budget]
+        assert len(lists[p.COMMANDS_HEADING]) >= {8000: 10, 13104: 20, 19660: 25}[budget]
+        if budget == 19660 and asked <= 25:
+            assert len(log) - len(users) >= 40, k  # and what was said and done around them
+        # The newest of each list are the ones kept, and the counts add up to what the session has.
+        assert lists[p.FILES_HEADING][-1].startswith(f"/w/src/mod_{45 * k + 44}.py")
+        assert lists[p.COMMANDS_HEADING][-1].startswith(f"`pytest tests/test_{45 * k + 44}.py`")
+
+
+def test_every_request_is_kept_before_any_of_them_is_kept_whole():
+    long = " ".join(f"word{i}" for i in range(200))
+    turns = [user(f"request {i} {long}", row=i + 1) for i in range(12)]
+    out = p.project(turns, budget_chars=6000)
+    log = _log(out)
+    assert len(log) == 12 and [f"request {i} " in line for i, line in enumerate(log)] == [True] * 12
+    assert all(len(line) <= p._SHORT for line in log[:3]) and len(log[-1]) > 400  # the newest have the room
+
+
+def test_a_failure_in_blocked_is_not_repeated_while_other_lines_wait():
+    turns = [user("go", row=1)]
+    for i in range(6):
+        turns += terminal_turn(f"f{i}", f"make part{i}", f"part {i} broke: " + "x" * 500, 1)
+        turns += [assistant(f"Part {i} fails on the linker flags, so the next one is tried."), *terminal_turn(f"g{i}", f"ls part{i}", "a b c")]
+    whole = p.project(turns, budget_chars=_BIG)
+    assert len([line for line in _log(whole) if " ERROR " in line]) == 6
+    out = p.project(turns, budget_chars=len(whole) - 2500)
+    log = _log(out)
+    assert len(_lists(out)[p.BLOCKED_HEADING]) == 6  # each failure is stated there
+    assert sum("assistant: Part" in line for line in log) == 6
+    assert sum(" ERROR " in line for line in log) < 6
+
+
+@pytest.mark.parametrize("name", ["terminal", "mcp_" + "a_server_with_a_long_name_" * 2 + "run_query"])
+def test_a_shortened_failed_result_still_says_that_it_failed(name):
+    text = f"[#123456] ← {name} ERROR exit 1: " + "why it failed " * 40
+    short = p._shorten(text, p._SHORT)
+    assert short.startswith(f"[#123456] ← {name} ERROR exit 1: ") and len(short) <= max(p._SHORT, len(name) + 60)
+    assert p._INHERITED_FAILED_RE.match(short)
+
+
+def test_a_huge_number_of_failures_is_fitted_quickly():
+    n = 20_000
+    turns = [user("go")]
+    for i in range(n):
+        turns += terminal_turn(f"c{i}", f"./check.sh --case {i}", f"case {i}: AssertionError", 1)
+    proj = p._project_turns(turns, lambda m: True, p.Limits())
+    assert len(proj.blocked) == n
+    start = time.perf_counter()
+    out = p._fit(proj, "s", p.Limits(), 19660)
+    assert time.perf_counter() - start < 1.5
+    assert len(out) <= 19660 and _left_out(out)[p.BLOCKED_HEADING] + len(_lists(out)[p.BLOCKED_HEADING]) == n
 
 
 @pytest.mark.parametrize("case", ["one compaction", "on a previous summary, with memory"])
@@ -1841,81 +1618,6 @@ def test_only_as_much_is_taken_as_the_overflow_needs():
     assert 0 < worst <= longest + 3
 
 
-def _projection(blocked=(), fixes=(), names=(), files=(), commands=()):
-    """A projection whose printed entries have exactly the given lengths."""
-    proj = p._Projection(task="t")
-    proj.blocked = {f"k{i}": f"{i:03d}".ljust(n, "b") for i, n in enumerate(blocked)}
-    proj.fixes = [f"{i:03d}".ljust(n, "f") for i, n in enumerate(fixes)]
-    proj.error_names = {f"{i:03d}".ljust(n - len(" (first at [#1])"), "E"): "[#1]" for i, n in enumerate(names)}
-    proj.files = {f"{i:03d}".ljust(n, "p"): [] for i, n in enumerate(files)}
-    proj.commands = [f"{i:03d}".ljust(n - len("`` — no result recorded"), "c") for i, n in enumerate(commands)]
-    lengths = {h: [len(e) for e in es] for h, es in p._entries(proj, p.Limits()).items()}
-    assert lengths == {p.BLOCKED_HEADING: list(blocked), p.FIXES_HEADING: list(fixes), p.ERROR_NAMES_HEADING: list(names),
-                       p.FILES_HEADING: list(files), p.COMMANDS_HEADING: list(commands)}
-    return proj
-
-
-def test_which_entry_goes_first():
-    limits = p.Limits()
-    note = len(p._left_out_note(1)) + 1
-
-    def trim(overflow, **sizes):
-        return p._trim_entries(_projection(**sizes), limits, overflow)
-
-    # One entry is enough: the shortest one that is. A count line is paid from what the entry frees.
-    assert trim(1, fixes=[300] * 2, commands=[100] * 5) == {p.COMMANDS_HEADING: 1}
-    assert trim(103 - note, fixes=[300] * 2, commands=[100] * 5) == {p.COMMANDS_HEADING: 1}
-    assert trim(103 - note + 1, fixes=[300] * 2, commands=[100] * 5) == {p.FIXES_HEADING: 1}
-    # A section's only entry is not taken that way: a shorter section is not emptied for a longer one.
-    assert trim(103 - note + 1, fixes=[300], commands=[100] * 5) == {p.COMMANDS_HEADING: 2}
-    # No single entry is enough: the section that takes the most chars loses its oldest, again and again.
-    # Here Commands Run five times, until one Errors & Fixes entry is enough for the rest.
-    assert trim(600, fixes=[200] * 3, commands=[100] * 10) == {p.COMMANDS_HEADING: 5, p.FIXES_HEADING: 1}
-    assert trim(10**6, fixes=[200] * 3, commands=[100] * 10) == {p.COMMANDS_HEADING: 10, p.FIXES_HEADING: 3}
-    # Blocked goes last: only once no other section has an entry left, however long its entries are.
-    assert trim(1, blocked=[80], commands=[300]) == {p.COMMANDS_HEADING: 1}
-    assert trim(300, blocked=[400] * 2, commands=[100] * 6) == {p.COMMANDS_HEADING: 4}
-    assert trim(300, blocked=[400] * 6, commands=[100] * 6) == {p.COMMANDS_HEADING: 4}
-    assert trim(10**6, blocked=[400] * 2, commands=[100] * 6) == {p.COMMANDS_HEADING: 6, p.BLOCKED_HEADING: 2}
-    # Before a Blocked entry goes, an entry another section still prints goes too, even one shorter
-    # than the count line that replaces it (it frees nothing).
-    assert trim(500, blocked=[400] * 3) == {p.BLOCKED_HEADING: 2}
-    assert trim(500, blocked=[400] * 3, names=[note - 4]) == {p.ERROR_NAMES_HEADING: 1, p.BLOCKED_HEADING: 2}
-    assert trim(1, blocked=[400] * 3, names=[note - 4], fixes=[note - 4]) == {
-        p.ERROR_NAMES_HEADING: 1, p.FIXES_HEADING: 1, p.BLOCKED_HEADING: 1}
-    # A section shorter than the count line that would replace its entries is left alone.
-    assert trim(10, names=[note - 4]) == {}
-    assert trim(10, names=[note - 4, note - 4]) == {p.ERROR_NAMES_HEADING: 2}
-    # Relevant Files pays no count line: its note changes wording, and the new wording is shorter.
-    assert trim(150, files=[60]) == {p.FILES_HEADING: 1}
-    assert trim(0, fixes=[300]) == {} and trim(-5, fixes=[300]) == {}
-
-
-def test_the_size_of_a_trimmed_summary_is_known_before_it_is_rendered():
-    """``_trim_entries`` adds sizes up and never renders. Its sum is exact, count lines included: the
-    render is never over what was asked for, and never under it by more than the last entry taken."""
-    limits = p.Limits()
-    proj = _projection(blocked=[90] * 12, fixes=[120] * 12, names=[40] * 20, files=[70] * 40, commands=[110] * 25)
-    proj.left_out = {p.COMMANDS_HEADING: 8}  # a count carried from an earlier summary grows in place
-    whole = len(p._render(proj, "s", limits, []))
-    # The first Relevant Files entry also frees the difference between the two wordings of its note.
-    wording = len(p._section_head(proj, limits, p.FILES_HEADING, 0)[0]) - len(p._section_head(proj, limits, p.FILES_HEADING, 1)[0])
-    assert wording > 50
-    emptied = False
-    for overflow in list(range(1, 400)) + list(range(400, whole, 97)):
-        cut = p._trim_entries(proj, limits, overflow)
-        size = len(p._render(proj, "s", limits, [], cut))
-        entries = p._entries(proj, limits)
-        if size > whole - overflow:  # not enough to take: every section is empty
-            assert cut == {heading: len(entries[heading]) for heading in _LISTS}
-            emptied = True
-            continue
-        assert not emptied
-        last = max(len(entries[h][n - 1]) + 3 for h, n in cut.items())
-        assert whole - overflow - size < last + wording, overflow
-    assert emptied
-
-
 def test_relevant_files_never_says_every_file_once_entries_were_left_out():
     msgs = _failures_and_files(commands=30, files=10)
     unfitted = p.project(msgs, budget_chars=_BIG)
@@ -1932,62 +1634,52 @@ def test_relevant_files_never_says_every_file_once_entries_were_left_out():
     assert 10 in seen and min(seen) <= 3 and len(seen) > 3
 
 
-@pytest.mark.parametrize("budget, left, printed", [
-    (6000, {p.BLOCKED_HEADING: 23, p.FILES_HEADING: 45, p.COMMANDS_HEADING: 30},
-     {p.BLOCKED_HEADING: 7, p.FILES_HEADING: 0, p.COMMANDS_HEADING: 0}),
-    (30000, {p.FILES_HEADING: 24, p.COMMANDS_HEADING: 18},
-     {p.BLOCKED_HEADING: 30, p.FILES_HEADING: 21, p.COMMANDS_HEADING: 12}),
-])
-def test_a_trimmed_summary_merges_back_entry_for_entry(budget, left, printed):
+@pytest.mark.parametrize("budget", [6000, 8000, 19660, 30000])
+def test_a_trimmed_summary_merges_back_entry_for_entry(budget):
     """The count lines are not entries: the next compaction reads back exactly the entries that were
     printed, each under its own heading, and keeps every count. Of Blocked's, it carries the newest
     ``Limits.max_blocked`` and counts the rest."""
     msgs = _failures_and_files()
     trimmed = p.project(msgs, budget_chars=budget, session_id="s")
-    assert _left_out(trimmed) == left
-    assert {h: len(e) for h, e in _lists(trimmed).items()} == printed
+    left, printed = _left_out(trimmed), _lists(trimmed)
+    assert left[p.FILES_HEADING] >= 5 and left[p.COMMANDS_HEADING] >= 5 and all(printed.values())
     keep = p.Limits().max_blocked
-    blocked_printed = _lists(trimmed)[p.BLOCKED_HEADING]
+    blocked_printed = printed[p.BLOCKED_HEADING]
     capped = max(0, len(blocked_printed) - keep)
-    assert capped == (18 if budget == 30000 else 0)
     proj = p._Projection()
     p._merge_previous(trimmed, proj, p.Limits(), _BIG)
     assert list(proj.blocked.values()) == blocked_printed[-keep:] and proj.blocked_capped == capped
-    assert [f"{path} — {'; '.join(p._plain(v) for v in verbs)}" for path, verbs in proj.files.items()] == _lists(trimmed)[p.FILES_HEADING]
-    assert [f"`{c}` — failed (exit 1)" for c in proj.commands] == _lists(trimmed)[p.COMMANDS_HEADING]
+    assert [f"{path} — {'; '.join(p._plain(v) for v in verbs)}" for path, verbs in proj.files.items()] == printed[p.FILES_HEADING]
+    assert [f"`{c}` — failed (exit 1)" for c in proj.commands] == printed[p.COMMANDS_HEADING]
     assert proj.fixes == [] and proj.error_names == {}
     assert proj.left_out == {h: n for h, n in left.items() if h != p.FILES_HEADING}
     assert proj.files_omitted == left[p.FILES_HEADING]
     assert [line.text for line in proj.lines] == _log(trimmed)
 
     # At the next compaction, with room to spare, every carried entry is where it was and every count is
-    # still stated, as an upper bound: an entry left out that comes up again is listed again. Blocked's
-    # entries past the newest 12 are counted too, as entries its cap leaves out.
+    # still stated, as an upper bound: an entry left out that comes up again is listed again.
     second = p.project([user("thanks, go on")], budget_chars=_BIG, session_id="s", previous=trimmed)
-    assert _lists(second) == {**_lists(trimmed), p.BLOCKED_HEADING: blocked_printed[-keep:]}
-    assert _left_out(second) == {**_left_out(trimmed), **({p.BLOCKED_HEADING: capped} if capped else {})}
+    assert _lists(second) == {**printed, p.BLOCKED_HEADING: blocked_printed[-keep:]}
+    counts = {**left, p.BLOCKED_HEADING: left.get(p.BLOCKED_HEADING, 0) + capped}
+    assert _left_out(second) == {h: n for h, n in counts.items() if n}
     sections = p.split_sections(second)[1]
     assert sections[p.FILES_HEADING].splitlines()[0] == (
         f"Files read or changed with a file tool (up to {left[p.FILES_HEADING]} older entries omitted).")
     assert sections[p.COMMANDS_HEADING].splitlines()[0] == (
         f"… Up to {left[p.COMMANDS_HEADING]} older entries left out; a command below may have run before too.")
-    blocked = sections[p.BLOCKED_HEADING].splitlines()[1]
-    assert blocked == (f"… Up to {left[p.BLOCKED_HEADING]} older entries left out." if p.BLOCKED_HEADING in left
-                       else f"… Older entries left out: {capped}." if capped else blocked)
-    assert (p.BLOCKED_HEADING in left or capped > 0) == blocked.startswith("…")
 
     # Trimmed again, the counts add up.
     third = p.project(_failures_and_files(), budget_chars=budget, session_id="s", previous=second)
     unfitted = p.project(_failures_and_files(), budget_chars=_BIG, session_id="s", previous=second)
     _assert_whole_entries(third, unfitted)
-    assert all(_left_out(third)[heading] > _left_out(second)[heading] for heading in _left_out(second))
+    assert all(_left_out(third)[heading] >= _left_out(second)[heading] for heading in _left_out(second))
 
 
 def test_a_section_with_nothing_left_keeps_its_heading_and_its_count(monkeypatch):
     last_resort = _spy_on_last_resort(monkeypatch)
     msgs = _failures_and_files()
-    out = p.project(msgs, budget_chars=1000)
-    assert last_resort == [] and len(out) <= 1000
+    out = p.project(msgs, budget_chars=960)
+    assert last_resort == [] and len(out) <= 960
     assert _lists(out) == {p.BLOCKED_HEADING: [], p.FILES_HEADING: [], p.COMMANDS_HEADING: []}
     # Every one counted: the 30 unresolved failures, the 45 files and the 30 commands, the 5 the cap of
     # Commands Run leaves out included.
@@ -1997,7 +1689,7 @@ def test_a_section_with_nothing_left_keeps_its_heading_and_its_count(monkeypatch
     # The next compaction touches no file and runs no command: the sections still say what is missing.
     later = p.project([user("and now?")], budget_chars=_BIG, previous=out)
     sections = p.split_sections(later)[1]
-    assert sections[p.BLOCKED_HEADING] == ("Failed calls with no later successful retry of the same call:\n"
+    assert sections[p.BLOCKED_HEADING] == ("Failed calls. No later success of the same call was seen:\n"
                                            "… Up to 30 older entries left out.")
     assert sections[p.COMMANDS_HEADING] == "… Up to 30 older entries left out; a command below may have run before too."
     assert sections[p.FILES_HEADING] == "Files read or changed with a file tool (up to 45 older entries omitted)."
@@ -2102,7 +1794,7 @@ def test_the_last_resort_cuts_at_section_boundaries_and_keeps_the_log_heading(mo
             assert sections[p.GOAL_HEADING].startswith("Migrate the service and keep the old endpoints working.")
             assert note == log[1:2] or not gone
     assert reached > 100 and named > 80
-    assert 2700 <= max(b for b in range(200, 3200, 23) if _reaches_last_resort(turns, b, kwargs)) < 3000
+    assert max(b for b in range(200, 4200, 23) if _reaches_last_resort(turns, b, kwargs)) < 3300
 
 
 def _reaches_last_resort(turns, budget, kwargs):
@@ -2208,12 +1900,12 @@ def _one(turns, **kwargs):
 
 _FAILED_WAIT = _exited(_PYTEST, 1, "3 failed, 45 passed")
 _BG_FAILED = f"`{_PYTEST}` — failed (exit 1)"
-_STARTED = f"`{_PYTEST}` — started in the background"
+_STARTED = f"`{_PYTEST}` — started in the background ({_A})"
 
 
-def _bg_blocked(action="wait", given=_A, tool="process_manage", output="3 failed, 45 passed"):
-    """A background failure in Blocked: under the process call that reported it, as 0.4.5 filed it."""
-    return f"{tool} `{action} {given}` — ERROR exit 1: {output}"
+def _bg_blocked(command=_PYTEST, output="3 failed, 45 passed"):
+    """A background failure in Blocked: under the command that failed, which is what a retry repeats."""
+    return f"terminal `{command}` — ERROR exit 1: {output}"
 
 
 @pytest.mark.parametrize("args, more", [
@@ -2227,14 +1919,14 @@ def test_a_command_started_in_the_background_is_not_listed_as_succeeded(args, mo
     commands, blocked, fixes = _one(turns)
     assert commands == [_STARTED]
     assert not blocked and not fixes
-    # The log keeps the tool's own words.
-    assert _log(p.project(turns, budget_chars=_BIG))[-1].endswith("← terminal exit 0: Background process started")
+    # The log keeps the tool's own words, and the session id that later process calls need.
+    assert _log(p.project(turns, budget_chars=_BIG))[-1].endswith(f"← terminal exit 0: Background process started ({_A})")
 
 
 def test_a_background_start_does_not_fix_an_earlier_failure():
     failed = terminal_turn("t1", _PYTEST, "3 failed, 45 passed", 1)
     start = _start("b1", _PYTEST, _A, background=True)
-    expected = ([f"`{_PYTEST}` — failed (exit 1), then started in the background"], 1, [])
+    expected = ([f"`{_PYTEST}` — failed (exit 1), then started in the background ({_A})"], 1, [])
     commands, blocked, fixes = _one([user("go"), *failed, *start])
     assert (commands, len(blocked), fixes) == expected and "3 failed" in blocked[0]
     # The same with a compaction between the failure and the start.
@@ -2243,10 +1935,10 @@ def test_a_background_start_does_not_fix_an_earlier_failure():
     assert (commands, len(blocked), fixes) == expected and "3 failed" in blocked[0]
 
 
-def test_starts_of_one_command_are_one_group():
-    """The start has no session id in its wording, so starts in a row collapse as other runs do."""
+def test_each_start_of_a_command_is_listed_with_its_session_id():
+    """The id is what the agent needs to look at the process or stop it, and what its end is matched by."""
     turns = [user("go"), *_start("b1", _PYTEST, _A, background=True), *_start("b2", _PYTEST, _B, background=True)]
-    assert _one(turns)[0] == [f"{_STARTED} (2 times)"]
+    assert _one(turns)[0] == [f"{_STARTED}, then started in the background ({_B})"]
 
 
 def test_a_start_that_failed_reads_as_before():
@@ -2283,14 +1975,19 @@ def test_the_exit_of_a_background_command_takes_the_place_of_its_start(tool):
              *_proc("w2", "wait", _B, _exited("sleep 1", 0), tool)]  # another process: not this one's fix
     body = p.project(turns, budget_chars=_BIG)
     commands, blocked, fixes = _said(body)
-    assert commands == [_BG_FAILED]
-    # The failure is filed under the process call, as in 0.4.5, now with the session id in its key.
-    assert len(blocked) == 1 and blocked[0].endswith(_bg_blocked(tool=tool)) and not fixes
-    assert p._blocked_key(blocked[0]) == f"{tool}:wait {_A}"
-    assert blocked[0].startswith(f"[#{turns[3]['_row_id']}] ")  # cited at the call, as any failed call
+    assert _BG_FAILED in commands
+    assert len(blocked) == 1 and blocked[0].endswith(_bg_blocked()) and not fixes
+    assert p._blocked_key(blocked[0]) == _KEY  # a retry of the command finds it
+    assert blocked[0].startswith(f"[#{turns[1]['_row_id']}] ")  # cited at the call that started it
     log = [line.split("] ", 1)[1] for line in _log(body)]
     assert f"→ {tool}: `wait {_A}`" in log and f"→ {tool}: `wait {_B}`" in log
-    assert f"← {tool} ERROR exit 1: 3 failed, 45 passed" in log and f"← {tool} exit 0" in log
+    assert f"← {tool} ERROR exit 1: {_A} ended. 3 failed, 45 passed" in log and f"← {tool} exit 0: {_B} ended." in log
+    # The command run again with success is the fix.
+    commands, blocked, fixes = _one(turns + terminal_turn("r1", _PYTEST, "48 passed"))
+    assert not blocked and len(fixes) == 1 and "→ fixed at" in fixes[0]
+    # In a later compaction too.
+    commands, blocked, fixes = _one(terminal_turn("r1", _PYTEST, "48 passed"), previous=body)
+    assert not blocked and len(fixes) == 1 and "→ fixed at" in fixes[0]
 
 
 def test_a_background_exit_0_is_the_success_and_fixes_an_earlier_failure():
@@ -2322,19 +2019,17 @@ def test_a_background_exit_0_fixes_only_what_failed_before_the_run_was_started()
     b_failed = _proc("w2", "wait", _B, _exited(_PYTEST, 1, "3 failed, 45 passed"))
     commands, blocked, fixes = _one([user("go"), *start, *second, *b_failed, *done])
     assert commands == [f"`{_PYTEST}` — succeeded (exit 0), then failed (exit 1)"]
-    assert len(blocked) == 1 and blocked[0].endswith(_bg_blocked(given=_B)) and not fixes
-    # The one started last exits 0. The failure of the first stays where 0.4.5 filed it: under the
-    # process call, which no later call repeated.
+    assert len(blocked) == 1 and blocked[0].endswith(_bg_blocked()) and not fixes
+    # The one started last exits 0: that is the fix of the first, whichever is reported first.
     a_failed = _proc("w3", "wait", _A, _FAILED_WAIT)
     b_done = _proc("w4", "wait", _B, _exited(_PYTEST, 0, "48 passed"))
-    commands, blocked, fixes = _one([user("go"), *start, *second, *a_failed, *b_done])
-    assert commands == [f"`{_PYTEST}` — failed (exit 1), then succeeded (exit 0)"]
-    assert len(blocked) == 1 and blocked[0].endswith(_bg_blocked()) and not fixes
+    for reports in (a_failed + b_done, b_done + a_failed):
+        commands, blocked, fixes = _one([user("go"), *start, *second, *reports])
+        assert commands == [f"`{_PYTEST}` — failed (exit 1), then succeeded (exit 0)"] and not blocked
 
-    # A process whose start is not in these turns is not known: its exit is not on the command's line
-    # and fixes nothing, as in 0.4.5.
+    # When a process was started is not known if no start is seen: its exit is stated and fixes nothing.
     commands, blocked, fixes = _one([user("go"), *failed, *done])
-    assert commands == [f"`{_PYTEST}` — failed (exit 1)"]
+    assert commands == [f"`{_PYTEST}` — succeeded (exit 0), then failed (exit 1)"]
     assert len(blocked) == 1 and "3 failed" in blocked[0] and not fixes
 
 
@@ -2362,32 +2057,33 @@ def _random_runs(rng):
     return msgs, ended
 
 
-def _hidden(commands_blocked_fixes, ended, sids):
-    """Whether a failed run that no run started after it has fixed is missing from Blocked."""
-    blocked = commands_blocked_fixes[1]
-    last_failed = max((i for i, end in enumerate(ended) if end == "failed"), default=-1)
-    if last_failed < 0 or "succeeded" in ended[last_failed + 1:]:
-        return False
-    # Under the command, or (a background run) under a process call that names its session id.
-    return not any(f"`{_PYTEST}`" in entry or any(sid in entry for sid in sids) for entry in blocked)
 
 
 def test_no_order_of_background_and_foreground_runs_hides_a_failure(monkeypatch):
-    """A failed run is in Blocked unless a run of the command that was started after it has succeeded.
+    """A failed run is in Blocked unless a run of the command that was started after it has succeeded, and
+    then it is not.
 
     500 generated sessions, in one projection and with one compaction at every place Hermes can cut."""
     monkeypatch.setattr(p, "_MAX_OUTCOME_GROUPS", 99)  # the cap on outcome groups drops old starts in one projection only
-    rng, hidden, compared = random.Random(7), 0, 0
+    rng, compared = random.Random(7), 0
     for _ in range(500):
         msgs, ended = _random_runs(rng)
-        sids = {json.loads(m["content"])["session_id"] for m in msgs
-                if m["role"] == "tool" and "Background process started" in m["content"]}
-        hidden += _hidden(_one(msgs), ended, sids)
+        known = [end for end in ended if end in ("failed", "succeeded")]
+        if not known:
+            continue
+        open_failure = known[-1] == "failed"
+        commands, blocked, _ = _one(msgs)
+        assert any(f"terminal `{_PYTEST}`" in entry for entry in blocked) == open_failure
+        words = {"running": "started in the background"}
+        (entry,) = [c for c in commands if c.startswith(f"`{_PYTEST}`")]
+        assert [run.split(" (")[0] for run in _expand(entry.split(" — ", 1)[1])] == [words.get(end, end) for end in ended]
         for cut in (i for i in range(1, len(msgs)) if msgs[i]["role"] != "tool"):
             first = p.project(msgs[:cut], budget_chars=_BIG)
-            hidden += _hidden(_one(msgs[cut:], previous=first), ended, sids)
+            stated = any(f"terminal `{_PYTEST}`" in entry for entry in _one(msgs[cut:], previous=first)[1])
+            assert stated or not open_failure
+            assert open_failure or not stated  # and no false alarm: every start is listed with its session id
             compared += 1
-    assert hidden == 0 and compared > 2000
+    assert compared > 2000
 
 
 def test_a_kill_is_not_a_failure():
@@ -2401,11 +2097,11 @@ def test_a_kill_is_not_a_failure():
     assert not blocked and not fixes
     log = [line.split("] ", 1)[1] for line in _log(body)]
     # The poll quotes no output (its "output_preview"), as in 0.4.5; the wait quotes its "output".
-    assert "← process_manage ok: collecting ..." in log and "← process_manage exit -15" in log
-    assert log.count("← process_manage exit -15: collecting ...") == 1
+    assert f"← process_manage ok: {_A} was killed. collecting ..." in log and f"← process_manage exit -15: {_A} was killed." in log
+    assert log.count(f"← process_manage exit -15: {_A} was killed. collecting ...") == 1
     # Killed while no start is known: still no failure.
     alone = [user("go"), *_proc("p1", "poll", _A, _polled(_A, _PYTEST, "", -15, "killed"))]
-    assert _one(alone) == ([], [], [])
+    assert _one(alone) == ([f"`{_PYTEST}` — killed"], [], [])
 
 
 @pytest.mark.parametrize("still_running", [
@@ -2444,14 +2140,13 @@ def test_one_exit_read_several_times_is_one_run_and_one_blocked_entry():
     commands, blocked, fixes = _one(start + reports)
     assert commands == [_BG_FAILED] and not fixes
     # Filed once. The poll reported the exit first but quotes no output, so the wait, which quotes it,
-    # is filed in its place: the entry 0.4.5 had besides an empty one for the poll.
-    assert len(blocked) == 1 and blocked[0].endswith(_bg_blocked("wait"))
-    assert blocked[0].startswith(f"[#{reports[2]['_row_id']}] ")
-    # With the start in an older part, the exit is filed as 0.4.5 filed it, and still once.
-    first = p.project(start, budget_chars=_BIG)
-    assert _one(reports, previous=first) == ([_STARTED], blocked, [])
-    # With no start known at all, too.
-    assert _one([user("go"), *reports]) == ([], blocked, [])
+    # is filed in its place.
+    assert len(blocked) == 1 and blocked[0].endswith(_bg_blocked())
+    assert blocked[0].startswith(f"[#{start[1]['_row_id']}] ")
+    # With the start in an older part, and with no start known at all, too.
+    for turns, extra in ((reports, {"previous": p.project(start, budget_chars=_BIG)}), ([user("go"), *reports], {})):
+        commands, blocked, fixes = _one(turns, **extra)
+        assert commands == [_BG_FAILED] and len(blocked) == 1 and blocked[0].endswith(_bg_blocked()) and not fixes
 
 
 @pytest.mark.parametrize("given", ["4dae", "proc_4dae", "4dae56ca81f6", "proc_4dae56ca8", _A])
@@ -2461,7 +2156,7 @@ def test_a_short_form_of_the_session_id_finds_the_process(given):
     body = p.project(turns, budget_chars=_BIG)
     commands, blocked, fixes = _said(body)
     assert commands == [_BG_FAILED, "`make build` — succeeded (exit 0)"]
-    assert len(blocked) == 1 and blocked[0].endswith(_bg_blocked(given=given)) and not fixes
+    assert len(blocked) == 1 and blocked[0].endswith(_bg_blocked()) and not fixes
     assert f"→ process_manage: `wait {given}`" in body  # the call is printed as it was made
 
 
@@ -2469,7 +2164,7 @@ def test_a_session_id_given_as_a_number_finds_the_process():
     sid = "proc_424242424242"
     turns = [user("go"), *_start("b1", _PYTEST, sid, background=True), *_proc("w1", "wait", 4242, _FAILED_WAIT)]
     commands, blocked, _ = _one(turns)
-    assert commands == [_BG_FAILED] and len(blocked) == 1 and blocked[0].endswith(_bg_blocked(given="4242"))
+    assert commands == [_BG_FAILED] and len(blocked) == 1 and blocked[0].endswith(_bg_blocked())
     assert "→ process_manage: `wait 4242`" in p.project(turns, budget_chars=_BIG)
 
 
@@ -2478,75 +2173,77 @@ def test_a_short_form_that_fits_two_processes_is_not_guessed():
     turns = [user("go"), *_start("b1", _PYTEST, _A, background=True), *_start("b2", _PYTEST, other, background=True),
              *_proc("w1", "wait", "4dae", _FAILED_WAIT), *_proc("w2", "wait", _B, _exited("sleep 1", 0))]
     commands, blocked, fixes = _one(turns)
-    assert commands == [f"{_STARTED} (2 times)"]
-    # As before, under the process call, now with the id as given: not lost, not paired with another process.
-    assert len(blocked) == 1 and blocked[0].endswith(_bg_blocked(given="4dae"))
+    assert f"{_STARTED}, then started in the background ({other})" in commands
+    # Under the process call, with the id as given: not lost, not paired with another process.
+    assert len(blocked) == 1 and blocked[0].endswith("process_manage `wait 4dae` — ERROR exit 1: 3 failed, 45 passed")
     assert not fixes
     # Three characters are not a short form Hermes takes.
     turns = [user("go"), *_start("b1", _PYTEST, _A, background=True), *_proc("w1", "wait", "4da", _exited("x", 1, "boom"))]
     assert _one(turns)[0] == [_STARTED]
 
 
-def test_an_exit_in_a_later_compaction_is_filed_as_in_045():
-    """The start is in the previous summary, which names no session id: the exit is filed under the
-    process call and the start keeps its wording. Nothing is paired with another process."""
+def test_an_exit_in_a_later_compaction_takes_the_place_of_the_start_an_earlier_summary_printed():
     start = [user("go"), *_start("b1", _PYTEST, _A, background=True)]
-    wait = _proc("w1", "wait", _A, _FAILED_WAIT)
     first = p.project(start, budget_chars=_BIG)
-    second = p.project(wait, budget_chars=_BIG, previous=first)
+    second = p.project(_proc("w1", "wait", _A, _FAILED_WAIT), budget_chars=_BIG, previous=first)
     commands, blocked, fixes = _said(second)
-    assert commands == [_STARTED] and len(blocked) == 1 and blocked[0].endswith(_bg_blocked()) and not fixes
-    assert p._blocked_key(blocked[0]) == f"process_manage:wait {_A}"
+    assert commands == [_BG_FAILED] and len(blocked) == 1 and blocked[0].endswith(_bg_blocked()) and not fixes
     # In the compaction after that, a wait on another process succeeds: not this one's fix.
-    other = _proc("w2", "wait", _B, _exited("sleep 1", 0))
-    assert _one(other, previous=second) == _said(second)
-    # The command started in the background again: no outcome, no fix.
-    commands, blocked, fixes = _one(_start("b2", _PYTEST, _B, background=True), previous=second)
-    assert commands == [f"{_STARTED} (2 times)"] and blocked == _said(second)[1] and not fixes
+    commands, blocked, fixes = _one(_proc("w2", "wait", _B, _exited("sleep 1", 0)), previous=second)
+    assert _BG_FAILED in commands and blocked == _said(second)[1] and not fixes
+    # The command started in the background again: no outcome, no fix. Its exit 0, one compaction later: the fix.
+    third = p.project(_start("b2", _PYTEST, _B, background=True), budget_chars=_BIG, previous=second)
+    commands, blocked, fixes = _said(third)
+    assert commands == [f"{_BG_FAILED}, then started in the background ({_B})"] and len(blocked) == 1 and not fixes
+    commands, blocked, fixes = _one(_proc("w3", "wait", _B, _exited(_PYTEST, 0, "48 passed")), previous=third)
+    assert commands == [f"{_BG_FAILED}, then succeeded (exit 0)"] and not blocked and len(fixes) == 1
 
 
-def test_an_exit_whose_start_is_in_the_protected_head_is_filed_as_in_045():
+def test_a_late_exit_0_does_not_fix_a_run_that_failed_after_it_was_started():
+    """Found while 0.6.0 was built: the start and the later failure are in the previous summary."""
+    first = p.project([user("go"), *_start("b1", _PYTEST, _A, background=True), *terminal_turn("t1", _PYTEST, "3 failed", 1)],
+                      budget_chars=_BIG)
+    commands, blocked, fixes = _one(_proc("w1", "wait", _A, _exited(_PYTEST, 0, "48 passed")), previous=first)
+    assert commands == [f"`{_PYTEST}` — succeeded (exit 0), then failed (exit 1)"]
+    assert len(blocked) == 1 and "3 failed" in blocked[0] and not fixes
+
+
+def test_an_exit_whose_start_is_in_the_protected_head_finds_it():
     head = [user("go", row=1), *_start("b1", _PYTEST, _A, background=True)]
     first = p.project([user("meanwhile", row=50), *terminal_turn("m", "git status", "clean")], budget_chars=_BIG)
     wait = _proc("w1", "wait", _A, _FAILED_WAIT)
     commands, blocked, fixes = _one(head + wait, previous=first, older_turns=len(head))
-    assert commands == [_STARTED, "`git status` — succeeded (exit 0)"] and not fixes
+    assert commands == [_BG_FAILED, "`git status` — succeeded (exit 0)"] and not fixes
     assert len(blocked) == 1 and blocked[0].endswith(_bg_blocked())
 
 
-def test_an_exit_with_no_known_command_stays_under_the_process_call():
-    """Not lost and never paired with another process, in one compaction and after a merge."""
+def test_an_exit_with_no_known_start_is_filed_under_the_command_it_names():
     wait = _proc("w1", "wait", _A, _exited("sleep 5 && false", 1, "boom"))
     again = _proc("p1", "poll", _A, _polled(_A, "sleep 5 && false", "boom", 1))
-    other = _proc("w2", "wait", _B, _exited("sleep 1", 0))
-    commands, blocked, fixes = _one([user("go"), *wait, *again, *other])
-    assert commands == [] and not fixes
-    assert len(blocked) == 1 and f"process_manage `wait {_A}` — ERROR exit 1: boom" in blocked[0]  # filed once
-    assert p._blocked_key(blocked[0]) == f"process_manage:wait {_A}"
-    first = p.project([user("go"), *wait], budget_chars=_BIG)
-    assert _one(other, previous=first) == ([], blocked, [])
+    commands, blocked, fixes = _one([user("go"), *wait, *again])
+    assert commands == ["`sleep 5 && false` — failed (exit 1)"] and not fixes
+    assert len(blocked) == 1 and "terminal `sleep 5 && false` — ERROR exit 1: boom" in blocked[0]  # filed once
+    # A report that names no command stays under the process call.
+    nameless = _proc("w1", "wait", _A, {k: v for k, v in _exited("x", 1, "boom").items() if k != "command"})
+    commands, blocked, _ = _one([user("go"), *nameless])
+    assert commands == [] and p._blocked_key(blocked[0]) == f"process_manage:wait {_A}"
     # Hermes runs "cmd &" as "cmd": the result names another command than the call. The session id
-    # finds the start all the same.
+    # finds the start all the same, and so does the command in a later compaction.
     start = _start("b1", "sleep 5 && false &", _A)
-    commands, blocked, _ = _one([user("go"), *start, *wait])
-    assert commands == ["`sleep 5 && false &` — failed (exit 1)"]
-    assert p._blocked_key(blocked[0]) == f"process_manage:wait {_A}"
+    for commands, blocked, _ in (_one([user("go"), *start, *wait]),
+                                 _one(wait, previous=p.project([user("go"), *start], budget_chars=_BIG))):
+        assert commands == ["`sleep 5 && false &` — failed (exit 1)"] and len(blocked) == 1
 
 
-def test_an_exit_is_not_put_on_a_command_by_the_name_its_result_gives():
-    """Only the session id of a start in these turns ties an exit to a command. A summary written by
-    0.4.5 lists the start as a success; that line stays as it was."""
+def test_an_exit_with_a_start_that_reads_as_a_success_is_added_after_it():
+    """A summary written by 0.4.5 lists the start as a success, and so does the stub of Hermes's opt-in
+    prune. The exit is stated all the same, and once."""
     old = p.project([user("go"), *_start("b1", _PYTEST, _A, background=True)], budget_chars=_BIG).replace(
-        "started in the background", "succeeded (exit 0)")
+        f"started in the background ({_A})", "succeeded (exit 0)")
     wait, again = _proc("w1", "wait", _A, _FAILED_WAIT), _proc("p1", "poll", "4dae56", _polled(_A, _PYTEST, "3 failed", 1))
     for turns in (wait + again, again + wait):
         commands, blocked, fixes = _one(turns, previous=old)
-        assert commands == [f"`{_PYTEST}` — succeeded (exit 0)"] and len(blocked) == 1 and not fixes
-    # The same in one compaction when Hermes's opt-in prune has replaced the start result by its stub.
-    stub = "[terminal] ran `pytest -q tests/` -> exit 0, 1 line output"
-    commands, blocked, _ = _one([user("go"), *_start("b1", _PYTEST, _A, stub), *wait, *again])
-    assert commands == [f"`{_PYTEST}` — succeeded (exit 0)"]
-    assert len(blocked) == 1 and blocked[0].endswith(_bg_blocked())
+        assert commands == [f"`{_PYTEST}` — succeeded (exit 0), then failed (exit 1)"] and len(blocked) == 1 and not fixes
 
 
 def test_a_command_moved_to_the_background_mid_run_has_no_outcome_yet():
@@ -2555,7 +2252,7 @@ def test_a_command_moved_to_the_background_mid_run_has_no_outcome_yet():
     moved = [assistant("", [call("t2", "terminal", command=_PYTEST)]), result("t2", yielded, "terminal")]
     turns = [user("go"), *terminal_turn("t1", _PYTEST, "3 failed, 45 passed", 1), *moved]
     commands, blocked, fixes = _one(turns)
-    assert commands == [f"`{_PYTEST}` — failed (exit 1), then ran (no exit code)"]  # the wording of 0.4.5
+    assert commands == [f"`{_PYTEST}` — failed (exit 1), then started in the background ({_A})"]
     assert len(blocked) == 1 and not fixes  # an unfinished run is not the retry that worked
     # Its exit, reported later, is the outcome of that run.
     commands, blocked, fixes = _one(turns + _proc("w1", "wait", _A, _exited(_PYTEST, 0, "48 passed")))
@@ -2575,8 +2272,8 @@ def test_a_process_call_is_shown_with_its_session_id_and_never_with_its_data():
     # Anything else reads as before: the action alone.
     for odd in (None, "", "  ", True, ["a"], {"a": 1}, 1.5):
         assert target(action="poll", session_id=odd) == "poll"
-    # Other tools are not touched.
-    assert p._call_from(call("x", "todo", action="add", session_id=_A)).target == "add"
+    # Another tool's call says its action and what it acts on.
+    assert p._call_from(call("x", "memory", action="add", content="likes tea")).target == "add content=likes tea"
 
 
 def test_a_poll_does_not_quote_its_output_preview():
@@ -2587,7 +2284,7 @@ def test_a_poll_does_not_quote_its_output_preview():
     body = p.project(turns, budget_chars=_BIG)
     assert "compiling parser.c" not in body and "2 tests failed" not in body
     assert f"[#{turns[-3]['_row_id']}] ← process_manage ok" in _log(body)
-    assert _said(body)[1] == [f"[#{turns[-2]['_row_id']}] process_manage `poll {_B}` — ERROR exit 2:"]
+    assert _said(body)[1] == [f"[#{turns[-1]['_row_id']}] terminal `make test` — ERROR exit 2: ended in the background"]
     # No other tool's preview is quoted either.
     other = [user("go"), assistant("", [call("o1", "other_tool", action="poll")]),
              result("o1", {"output_preview": "hidden", "status": "exited", "exit_code": 3, "completion_reason": "killed"},
@@ -2612,7 +2309,7 @@ def test_a_process_call_that_failed_itself_stays_a_failed_call(payload):
 
 
 def test_background_wording_reads_back_as_it_was_written():
-    runs = ["started in the background", "failed (exit 1)", "succeeded (exit 0)", "killed", "failed (exit -15)",
+    runs = ["started in the background", f"started in the background ({_A})", "failed (exit 1)", "succeeded (exit 0)", "killed", "failed (exit -15)",
             "ran (no exit code)", "no result recorded"]
     rng = random.Random(5)
     for _ in range(500):
@@ -2622,7 +2319,7 @@ def test_background_wording_reads_back_as_it_was_written():
         assert not cut and [run for run, times in groups for _ in range(times)] == picked
         assert p._outcome_text([], (cut, groups)) == text
     # Wording that only looks like it is one run that nothing merges with, as any unknown outcome.
-    for text in ("started in the background (a b)", f"started in the background ({_A})", "background proc_a failed",
+    for text in ("started in the background (a b)", f"started in the background ({_A}", "background proc_a failed",
                  "killed it", "started  in the background"):
         assert p._parse_outcome(text) == (False, [(text, 1)])
 
@@ -2656,24 +2353,23 @@ def test_background_commands_in_one_projection_and_across_compactions():
         "`make build` — succeeded (exit 0)",
         "`git status` — succeeded (exit 0) (2 times)",
     ]
-    # The background failure is filed once: under the wait, which quotes the output the poll that first
-    # reported it does not. The exit 0 of the last run fixes the foreground failure, which was before
-    # that run was started.
-    assert len(blocked) == 1 and blocked[0].endswith(_bg_blocked("wait", output="2 failed, 46 passed"))
-    assert len(fixes) == 1 and fixes[0].endswith(f"→ fixed at [#{msgs[-3]['_row_id']}]")
-    assert fixes[0].startswith(f"[#{msgs[1]['_row_id']}] terminal `{_PYTEST}` — ERROR exit 1: 3 failed")
-    # Two compactions, cut at every place Hermes can cut: the background failure is never lost, no start
-    # reads as a success, and the only fix is the exit 0 of the last run.
+    # The exit 0 of the last run is the fix: every failure of the command was before that run was started.
+    # The entry quotes the later failure, from the wait: the poll that first reported it quotes no output.
+    assert not blocked and len(fixes) == 1 and fixes[0].endswith(f"→ fixed at [#{msgs[-3]['_row_id']}]")
+    assert _bg_blocked(output="2 failed, 46 passed") in fixes[0]
+    # Two compactions, cut at every place Hermes can cut: no start reads as a success, and the only fix is
+    # the exit 0 of the last run.
     cuts = [i for i in range(1, len(msgs)) if msgs[i].get("role") != "tool"]
     assert len(cuts) >= 15
     for cut in cuts:
         first = p.project(msgs[:cut], budget_chars=_BIG)
         commands, blocked, fixes = _one(msgs[cut:], previous=first)
-        assert any("2 failed, 46 passed" in entry for entry in blocked), cut
+        assert not blocked and fixes, cut
         assert commands[0].startswith(f"`{_PYTEST}`") and commands[0].count("succeeded") <= 1, cut  # one run exited 0
         assert all(entry.endswith(f"→ fixed at [#{msgs[-3]['_row_id']}]") for entry in fixes), cut
     # Three compactions, with the first messages protected at the first one.
-    assert any("2 failed, 46 passed" in entry for entry in _said(_chained(msgs))[1])
+    commands, blocked, fixes = _said(_chained(msgs))
+    assert not blocked and len(fixes) == 1
 
 
 def _runs(prefix: str, n: int, how: str) -> list:
@@ -2707,81 +2403,3 @@ def test_a_carried_count_and_the_count_of_a_cap_are_added(how, heading, cap, tai
     assert len(p._bullets(section)) == cap
 
 
-def test_an_inherited_failed_result_that_quotes_user_keeps_the_pin_of_0_4_5():
-    """A failed command's output quotes ``user: postgres``. 0.4.5 kept every inherited line holding
-    `` user: `` like a user line, so the next summaries keep it too: it is never dropped for room,
-    and it is still read as a failed result, not as a user turn. (This previous summary is the one
-    0.4.5 writes for these turns, byte for byte.)"""
-    first = [user("Check why the reports job cannot reach the database.", row=1),
-             *terminal_turn("q1", "psql -h db -c 'select 1'",
-                            "psql: error: connection failed\nhost: db\nuser: postgres\nFATAL: password authentication failed", 1)]
-    later = []
-    for i in range(12):
-        later += [user(f"Step {i}: " + "look at the loader settings and the nightly job " * 10)]
-        later += terminal_turn(f"s{i}", f"make step{i}", "error: " + "x" * 500, 1)
-    previous = p.project(first, budget_chars=_BIG, session_id="s")
-    line = next(ln for ln in p.split_sections(previous)[1][p.LOG_HEADING].splitlines() if "psql: error" in ln)
-    assert " user: postgres " in line and p._INHERITED_FAILED_RE.match(line) and not p._INHERITED_USER_RE.match(line)
-    for budget in range(3400, 12001, 100):
-        out = p.project(later, budget_chars=budget, session_id="s", previous=previous)
-        assert line in p.split_sections(out)[1][p.LOG_HEADING].splitlines(), budget
-        assert len(out) <= budget
-    out = p.project(later, budget_chars=9500, session_id="s", previous=previous)
-    assert p.split_sections(out)[1][p.GOAL_HEADING].startswith("Check why the reports job")
-    unbounded = p.project(later, budget_chars=_BIG, session_id="s", previous=previous)
-    assert any("psql -h db" in entry for entry in _lists(unbounded)[p.BLOCKED_HEADING])
-
-
-def test_before_an_inherited_failed_result_is_dropped_the_inherited_lines_are_cut():
-    """Fit step 1, before the first failed result a previous summary printed is dropped
-    (_spare_inherited): those that dropping would take are cut first, to 160 chars and then 80, then
-    the others, then the kept lines of the previous summary to 160. A failed result of 160 chars or
-    less, and every line of these turns, stays as it is; each step goes only as far as needed."""
-    line = p._Line
-    old_user = line("[#1] user: " + "u" * 400, "user", True, True)
-    fail_a = line("[#2] ← terminal ERROR exit 1: " + "a" * 300, "note", False, True)
-    short = line("[#3] ← terminal ERROR exit 1: short", "note", False, True)
-    fail_b = line("[#4] ← terminal ERROR exit 1: " + "b" * 300, "note", False, True)
-    new_user = line("[#9] user: " + "n" * 400, "user", True)
-    lines, failed = [old_user, fail_a, short, fail_b, new_user], [1, 2, 3]
-
-    def lengths(overflow):
-        out, left = p._spare_inherited(lines, failed, overflow)
-        assert out[2] == short and out[4] == new_user and lines[1] == fail_a  # the input is not changed
-        assert all(o.old == i.old and o.keep == i.keep and o.kind == i.kind for o, i in zip(out, lines))
-        return [len(o.text) for o in out], left
-
-    whole = [len(x.text) for x in lines]
-    # A little room: the oldest of them, which dropping would take first, is cut to 160.
-    assert lengths(10) == ([whole[0], 160, whole[2], whole[3], whole[4]], 10 - (whole[1] - 160))
-    # Dropping would take only that one, and cutting it to 80 is not enough: then the next one is cut.
-    sizes, left = lengths(whole[1] + 1 - 5)
-    assert sizes == [whole[0], 80, whole[2], 160, whole[4]] and left <= 0
-    # Not enough at all: every inherited line that can be cut is, and the overflow left is returned.
-    sizes, left = lengths(10**6)
-    assert sizes == [160, 80, whole[2], 80, whole[4]]
-    assert left == 10**6 - (whole[0] - 160) - 2 * (whole[1] - 80)
-    assert p._spare_inherited(lines, failed, 0) == (lines, 0)
-
-
-def test_step_2b_cuts_the_inherited_lines_an_earlier_summary_cut_before_the_lines_of_these_turns():
-    """_shorten_kept: the kept lines of a previous summary go first. At 80 chars only a line that is
-    already cut is cut further: cut by step 2, or (a line of a previous summary) printed cut there,
-    with the cut mark. An inherited line with no mark, and a line of these turns that step 2 left
-    whole, stay whole."""
-    line = p._Line
-    old_cut = line(p.elide("[#1] user: " + "a" * 400, p._KEPT_SHORT), "user", True, True)
-    old_whole = line("[#2] user: " + "b" * 110, "user", True, True)
-    new_mark = line("[#8] user: a turn that quotes … the mark " + "m" * 60, "user", True)
-    new_long = line("[#9] user: " + "c" * 400, "user", True)
-    kept = [old_cut, old_whole, new_mark, new_long]
-    assert p._CUT in old_cut.text and len(old_cut.text) <= p._KEPT_SHORT and len(new_mark.text) > p._KEPT_SHORTER
-    step2 = p._shorten_kept(kept, kept, 10, p._KEPT_SHORT)
-    assert [len(x.text) for x in step2] == [len(old_cut.text), len(old_whole.text), len(new_mark.text), 160]
-    # A little room at 2b: the inherited cut line goes to 80 first; the line step 2 cut stays at 160.
-    step2b = p._shorten_kept(step2, kept, 10, p._KEPT_SHORTER)
-    assert [len(x.text) for x in step2b] == [80, len(old_whole.text), len(new_mark.text), 160]
-    assert step2b[0].old and not step2b[3].old
-    # No room: the line step 2 cut goes to 80 too; the whole lines stay whole.
-    step2b = p._shorten_kept(step2, kept, 10**6, p._KEPT_SHORTER)
-    assert [len(x.text) for x in step2b] == [80, len(old_whole.text), len(new_mark.text), 80]

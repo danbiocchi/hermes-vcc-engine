@@ -3,7 +3,7 @@
 Runs every compaction path over the sessions in a Hermes ``state.db`` (opened read-only)
 and records two things:
 
-* timings (median of ``--repeat`` runs) for the projector, the anchor index, the engine's
+* timings (median of ``--repeat`` runs) for the projector, the engine's
   ``_generate_summary`` and a full ``compress()``;
 * a SHA-256 of every output, so an optimization can be proven to change nothing.
 
@@ -259,15 +259,8 @@ def _no_fallback(eng) -> None:
 
 def run(args) -> int:
     _setup(Path(args.repo).resolve(), Path(args.hermes_dir).expanduser())
-    import agent.context_compressor as cc
     import engine as engine_mod
     import projector
-
-    anchors = None
-    try:
-        import anchors as anchors  # noqa: PLC0414 (present from v0.2)
-    except ImportError:
-        pass
 
     corpus = Path(args.corpus).expanduser()
     if args.check_golden:
@@ -292,15 +285,6 @@ def run(args) -> int:
         row["projector_ms"] = t
         for b, out in zip(PROJECTOR_BUDGETS, outs):
             hashes[f"{sid}|projector|{b}"] = _sha(out)
-
-        t, _ = _median_ms(lambda: cc._build_anchor_index(msgs), args.repeat)
-        row["anchor_hermes_ms"] = t
-        if anchors is not None:
-            t, fast = _median_ms(lambda: anchors.build(msgs), args.repeat)
-            row["anchor_fast_ms"] = t
-            if fast != cc._build_anchor_index(msgs):
-                print(f"!! fast anchor index differs from Hermes on {sid}", file=sys.stderr)
-                return 2
 
         def one_step():
             eng = _engine(engine_mod, sid)
@@ -342,7 +326,7 @@ def run(args) -> int:
 
 
 def _report(rows: list[dict]) -> None:
-    cols = ["projector_ms", "anchor_hermes_ms", "anchor_fast_ms", "summary_ms", "summary_2step_ms", "compress_ms"]
+    cols = ["projector_ms", "summary_ms", "summary_2step_ms", "compress_ms"]
     cols = [c for c in cols if any(c in r for r in rows)]
     print(f"{'session':16} {'msgs':>5} {'chars':>10} " + " ".join(f"{c[:-3]:>15}" for c in cols))
     for r in sorted(rows, key=lambda r: r["chars"]):

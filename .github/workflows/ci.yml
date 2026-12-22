@@ -33,6 +33,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: no invisible unicode or committed bytecode
+        env:
+          LC_ALL: C.UTF-8
         run: |
-          ! grep -rnP '[\x{200b}-\x{200f}\x{202a}-\x{202e}\x{2066}-\x{2069}\x{feff}]' --include='*.py' .
-          ! find . -name '*.pyc' -o -name '*.pyo' | grep .
+          # Exit 1 of grep is "nothing found". A bare "! grep" would not stop the step when it finds something,
+          # and an error of grep itself (exit 2) must not pass either.
+          rc=0; grep -rnP '[\x{061c}\x{180e}\x{200b}-\x{200f}\x{202a}-\x{202e}\x{2060}-\x{206f}\x{feff}\x{e0000}-\x{e007f}]' --include='*.py' . || rc=$?
+          [ "$rc" -eq 1 ]
+          rc=0; find . \( -name '*.pyc' -o -name '*.pyo' \) | grep . || rc=$?
+          [ "$rc" -eq 1 ]

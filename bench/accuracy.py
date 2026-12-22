@@ -254,8 +254,7 @@ def run(args) -> int:
     stock_engine = None
     if "STOCK" in conditions:
         import engine
-        stock_engine = engine.VccEngine(config={"context": {"vcc": {"fast_anchors": False}}},
-                                        config_context_length=args.ctx)
+        stock_engine = engine.VccEngine(config={}, config_context_length=args.ctx)
         stock_engine.update_model(model=args.model, context_length=args.ctx, base_url=args.base_url,
                                   api_key=args.api_key, provider="custom")
 

@@ -2,14 +2,14 @@
 
 Hermes answers a background start at once, with ``"exit_code": 0`` and the text "Background
 process started". The command has not finished: its exit status arrives later, in the result of a
-``process_manage`` call (``process`` in older sessions) that names the session id. Up to 0.4.5 the
-summary listed the started command as "succeeded (exit 0)", filed the real exit under the process
-call's action alone (``wait``), and so let a wait on any other process count as its fix. Now the
-start reads "started in the background", the exit reported in the same compaction takes its place,
-and a failure is filed under the process call with its session id.
+``process_manage`` call (``process`` in older sessions) that names the session id, or in a notice that
+Hermes adds as a user row. Up to 0.4.5 the summary listed the started command as "succeeded (exit 0)",
+filed the real exit under the process call's action alone (``wait``), and so let a wait on any other
+process count as its fix. Now the start reads "started in the background", the exit takes its place
+whenever it is reported, and a failure is filed under the command itself, which is what a retry repeats.
 
 Part 1 needs nothing but this repo. Every case is a short session built from the result shapes of
-Hermes v0.21.7 to v0.23.6 (``tests/test_engine.py`` builds the same results with Hermes's own code,
+Hermes since v0.21.7 (``tests/test_engine.py`` builds the same results with Hermes's own code,
 so a rewording there fails a test). For each case the script lists statements the transcript does
 not support and counts the ones the summary makes:
 
@@ -24,6 +24,7 @@ not support and counts the ones the summary makes:
 * ``prefix_id``: two processes, each waited on by a short form of its session id;
 * ``exit_in_the_next_compaction``: started in one compaction, exit 1 reported in the next, then
   read once more;
+* ``exit_in_a_notice``: started, and the notice of a user row reports exit 1;
 * ``moved_mid_run``: the command fails, is run again, and Hermes moves that run to the background
   before it has finished ("no exit status yet");
 * ``exit_0_of_an_earlier_start``: started, then the same command fails in the foreground, then the
@@ -32,8 +33,7 @@ not support and counts the ones the summary makes:
 ``outcome_under_a_tight_budget`` is the second count: six background commands whose exit the
 transcript states (three failed, two exited 0, one was killed) in a session too long for a
 6,000-char summary to keep every report in its log. It counts the commands whose line in Commands
-Run states the real outcome, and the failed ones whose failure Blocked lists (under the process
-call that reported it, which names the session id).
+Run states the real outcome, and the failed ones whose failure Blocked lists.
 
 Part 2 is optional and reads private data (``--corpus``, the frozen sessions of ``bench/bench.py``).
 It counts the background starts and the process calls there and how the summary lists them. Only
@@ -63,7 +63,7 @@ START_OUTPUT = "Background process started"
 PROCESS_TOOLS = ("process_manage", "process")
 
 # --------------------------------------------------------------------------------------
-# Hermes's result shapes (v0.21.7 to v0.23.6). tests/test_engine.py compares them with Hermes's code.
+# Hermes's result shapes since v0.21.7. tests/test_engine.py compares them with Hermes's code.
 # --------------------------------------------------------------------------------------
 
 
@@ -113,6 +113,12 @@ def moved(sid: str, output: str) -> dict:
 def killed(sid: str, output: str) -> dict:
     return {"status": "killed", "session_id": sid, "completion_reason": "killed",
             "termination_source": "process.kill", "output": output}
+
+
+def notice(sid: str, command: str, exit_code: int, output: str) -> str:
+    """The text of the user row Hermes adds when a process ends that was to be reported."""
+    how = "completed normally" if exit_code == 0 else "exited"
+    return f"[IMPORTANT: Background process {sid} {how} (exit code {exit_code}).\nCommand: {command}\nOutput:\n{output}]"
 
 
 # --------------------------------------------------------------------------------------
@@ -179,6 +185,7 @@ def cases() -> dict[str, list[list[dict]]]:
         "exit_in_the_next_compaction": [[ask, *_start(PYTEST, A, background=True)],
                                         [*_process("wait", A, exited(PYTEST, 1, "3 failed, 45 passed")),
                                          *_process("poll", A, polled(A, PYTEST, "3 failed, 45 passed", 1))]],
+        "exit_in_a_notice": [[ask, *_start(PYTEST, A, background=True), _user(notice(A, PYTEST, 1, "3 failed, 45 passed"))]],
         "moved_mid_run": [[ask, *_run(PYTEST, "3 failed, 45 passed", 1),
                            *_turn("terminal", moved(A, "collecting ..."), command=PYTEST)]],
         "exit_0_of_an_earlier_start": [[ask, *_start(PYTEST, A, background=True),
@@ -246,11 +253,11 @@ def _says(view: dict, command: str, word: str) -> bool:
 def wrong_statements(name: str, view: dict) -> dict[str, bool]:
     """Statement -> whether the summary of case ``name`` makes it. None of them is supported by the transcript."""
     blocked, fixes = view["blocked"], view["fixes"]
-    in_blocked = any("3 failed" in b for b in blocked)
-    if name == "exit_1":
+    in_blocked = any("3 failed" in b and f"terminal `{PYTEST}` \u2014 ERROR exit 1" in b for b in blocked)
+    if name in ("exit_1", "exit_in_a_notice"):
         return {"the started command is listed as succeeded": _says(view, PYTEST, "succeeded"),
                 "its failure is marked fixed by a wait on another process": bool(fixes),
-                "its failure is missing from Blocked": not in_blocked}
+                "its failure is not in Blocked under the command": not in_blocked}
     if name == "never_polled":
         return {"the started command is listed as succeeded": _says(view, PYTEST, "succeeded")}
     if name in ("start_after_failure", "start_after_failure_merged"):
@@ -276,7 +283,8 @@ def wrong_statements(name: str, view: dict) -> dict[str, bool]:
                 "one exit is listed as more than one run": _says(view, PYTEST, "times")
                 or view["commands"].get(PYTEST, "").count("failed") > 1,
                 "the started command is listed as succeeded": _says(view, PYTEST, "succeeded"),
-                "its failure is missing from Blocked": not in_blocked}
+                "the ended command is listed as running": _says(view, PYTEST, "started"),
+                "its failure is not in Blocked under the command": not in_blocked}
     if name == "spawn_failed":
         return {"the failed start is not listed as failed (exit -1)": view["commands"].get(PYTEST) != "failed (exit -1)",
                 "the failed start is missing from Blocked": not any("Failed to start" in b for b in blocked)}
@@ -292,14 +300,13 @@ def tight_counts(projector) -> dict:
     turns, truth = tight_session()
     body = projector.project(turns, budget_chars=TIGHT)
     view = read(projector, body)
-    sids = {command: tight_sid(i) for i, command in enumerate(truth)}
     failed = [c for c, outcome in truth.items() if outcome.startswith("failed")]
     wait_lines = sum(1 for line in body.splitlines() if "← process_manage" in line)
     return {"budget_chars": TIGHT, "summary_chars": len(body), "background_commands": len(truth),
             "process_result_lines_left_in_the_log": wait_lines,
             "commands_listed_with_their_real_outcome": sum(_says(view, c, outcome) for c, outcome in truth.items()),
             "failed_commands": len(failed),
-            "failures_in_blocked": sum(any(sids[c] in b for b in view["blocked"]) for c in failed)}
+            "failures_in_blocked": sum(any(f"terminal `{c}` \u2014 ERROR exit" in b for b in view["blocked"]) for c in failed)}
 
 
 # --------------------------------------------------------------------------------------
@@ -315,7 +322,18 @@ def _json(text: str):
     return value if isinstance(value, dict) else None
 
 
+def _proofs():
+    """``bench/proofs.py``, which reads the notices of Hermes and prints a long command as an entry does."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("vcc_background_proofs", BENCH / "proofs.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def corpus_counts(projector, sessions) -> dict:
+    proofs = _proofs()
     limits = projector.Limits(max_commands=10**6)
     out = {"sessions": 0, "terminal_results": 0, "command_lines": 0, "background_starts": 0,
            "commands_started_in_the_background": 0, "of_them_listed_as_started_in_the_background": 0,
@@ -329,11 +347,13 @@ def corpus_counts(projector, sessions) -> dict:
         calls: dict[str, tuple[str, dict]] = {}
         either = False
         started: dict[str, set] = {}  # command as listed -> its background session ids
-        exits: set = set()  # session ids a process result reports the exit of
+        exits: set = set()  # session ids that a process result or a notice reports the exit of
         for message in messages:
             for tc in message.get("tool_calls") or []:
                 fn = tc.get("function") or {}
                 calls[tc.get("id")] = (fn.get("name") or "", _json(fn.get("arguments") or "") or {})
+            if message.get("role") == "user":
+                exits.add(proofs.Notice(projector.content_text(message.get("content"))).sid)
             if message.get("role") != "tool":
                 continue
             name, args = calls.get(message.get("tool_call_id"), ("", {}))
@@ -343,7 +363,7 @@ def corpus_counts(projector, sessions) -> dict:
                 if data.get("output") == START_OUTPUT and isinstance(data.get("session_id"), str):
                     either = True
                     out["background_starts"] += 1
-                    command = projector.clean(str(args.get("command") or ""), limits.call_chars)
+                    command = proofs.printed_target(projector, str(args.get("command") or ""))
                     started.setdefault(command, set()).add(data["session_id"])
             elif name in PROCESS_TOOLS:
                 either = True

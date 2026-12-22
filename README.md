@@ -26,7 +26,7 @@ Restart Hermes: on Hermes v1.0 and later that is the gateway, where every sessio
 
 To go back, run `hermes config set context.engine compressor`.
 
-It needs Hermes `0.21.7` or newer and has no dependencies. The tests pass on `v0.21.7`, `v0.22.2`, `v0.22.4`, `v0.22.5`, every release from `v0.23.0` to `v0.23.6` and every release from `v1.0.0` to `v1.0.7`. On an older Hermes, the tests for things it does not have are skipped.
+It needs Hermes `0.21.7` or newer and has no dependencies. The tests pass on `v0.21.7`, `v0.22.2`, `v0.22.4`, `v0.22.5`, every release from `v0.23.0` to `v0.23.6` and every release from `v1.0.0` to `v1.0.8`. On an older Hermes, the tests for things it does not have are skipped.
 
 ## Is it for you?
 
@@ -76,7 +76,7 @@ The sample is shortened. The [full output](docs/HOW-IT-WORKS.md#a-worked-example
 
 ## The evidence
 
-All numbers come from real Hermes sessions on real hardware: Qwen3.8-27B (IQ3_S, llama.cpp) on a GTX 1080 + GTX 1070, with version 0.4.0 of the plugin.
+All numbers come from real Hermes sessions on real hardware: Qwen3.8-27B (IQ3_S, llama.cpp) on a GTX 1080 + GTX 1070, with version 0.4.0 of the plugin unless a row says 0.6.0.
 
 The recall test took 23 real compaction windows and asked the model 416 machine-graded questions about what happened before the cut, each in two wordings. The model saw the exact message list Hermes sends after compaction.
 
@@ -92,8 +92,8 @@ The lead over stock Hermes is +14.8 points (95% CI +10.7 to +19.1, p < 0.001). I
 | Wait before the model can start replying, median | 539 s | **70 s** |
 | Model calls per compaction | 1 long generation | **0** |
 | Same input gives the same summary | No | **Yes** |
-| Session-log lines whose words all appear in the cited message | not applicable | **937 / 937** |
-| `[#N]` links that open the right message | not applicable | **436 / 436** |
+| Statements of a summary that contradict the stored messages, 21 real sessions (0.6.0) | not applicable | **0 of 2,589** |
+| `[#N]` links that open the right message, 41 stored summaries (0.6.0) | not applicable | **856 / 856** |
 
 What these numbers don't show:
 
@@ -111,16 +111,15 @@ Everything is optional. The keys go under `context.vcc` in `config.yaml`.
 
 | Key | Default | Effect |
 |---|---|---|
-| `budget_ratio` | `0.06` | Summary size as a share of the context window |
+| `budget_ratio` | `0.06` | Summary size as a share of the context window. Hermes allows at most 5%, so only a smaller value changes anything |
 | `min_budget_tokens` | `1500` | Smallest summary budget |
 | `max_budget_tokens` | `8000` | Largest summary budget |
 | `fallback_to_llm` | `true` | If the summary raises an error, use Hermes's stock summary for that pass |
-| `fast_anchors` | `true` | Build Hermes's anchor index with a faster builder that is checked against Hermes's own |
 | `only_local_models` | `false` | Use vcc only while the chat model runs locally; hosted models get Hermes's stock summary |
 | `cold_cache_prune` | `false` | Let Hermes replace old tool results with one-line stubs once the prompt cache has expired or the model was switched |
 | `idle_compaction` | `false` | Let Hermes compact a chat while it sits idle, before it reaches the compaction threshold |
 
-You can also switch hosted models from any chat with `/vcc on`, `/vcc off` and `/vcc default`. Local models always use vcc.
+You can also switch hosted models from any chat with `/vcc on`, `/vcc off` and `/vcc default`. Local models always use vcc. `/vcc` alone says whether vcc is in use and what its last summary was.
 
 Hermes v0.23.3 and later shorten old tool results between compactions by themselves, once the prompt cache has expired. With vcc that happens only if you set `cold_cache_prune: true`, or `compression.proactive_prune_tokens` for Hermes's token-triggered prune.
 
@@ -134,22 +133,22 @@ Ranges, how the budget is computed, what counts as a local model, the prune sett
 - It reads Hermes's config and writes one file: a single boolean in `<HERMES_HOME>/vcc_state.json`, when you use `/vcc`.
 - It never modifies or deletes session messages.
 - Tool output is treated as data. Control characters and chat-template markers are stripped, and quoted text can't open a new section. Fuzz tests cover this.
+- Hermes's redactor sees every quoted text before it is cut, and the finished summary again.
 - If a Hermes internal it depends on is missing after an update, the engine runs as the stock compressor and logs a warning.
 
 The full list, including the private Hermes internals the engine relies on, is in [section 9](docs/HOW-IT-WORKS.md#9-security-and-privacy). To report a problem, see [SECURITY.md](.github/SECURITY.md).
 
 ## Limitations
 
-- It quotes and doesn't reason. There are no Key Decisions or rationale sections, so reasons survive only as excerpts of what the assistant wrote.
-- "Fixed" means the identical call later succeeded. A fix that used a different command isn't paired with the failure. Calls to Hermes's process tool are identical only when they name the same process.
-- "Failed" means a non-zero exit code, an error or `success: false` in the tool's result. A non-zero exit that Hermes marks as not an error (a grep with no match, a diff that found a difference, a false `test`) reads `succeeded (exit 1)`, with Hermes's note in the log, kept like a failed result's line. Up to 0.4.5 it was a failure, and stayed in Blocked. A result Hermes pruned to a one-line stub has lost that note and reads as failed.
-- A command started in the background reads `started in the background`. When a process result in the same compaction says how it ended, the start's place reads `failed (exit 1)`, `succeeded (exit 0)` or `killed`. A failure is in Blocked under the process call that reported it, and an exit 0 fixes only what failed before that run was started. Up to 0.4.5 the start itself was listed as `succeeded (exit 0)`. An exit reported in a later compaction is in Blocked when it failed and is not added to the command's line; an exit that arrives only in Hermes's own completion notice is not read; and on Hermes up to v0.23.2 the start reaches the summary as a stub and reads as before ([section 6](docs/HOW-IT-WORKS.md#6-what-it-gives-up)).
-- The summary is capped (40 files, 25 commands, 12 fixes, 20 error names, the newest log lines that fit), and each list says how many older entries it leaves out. Blocked lists every unresolved failure of the turns being compacted while there is room, and carries at most the 12 newest of the previous summary's, counting the rest. Anything dropped is still in Hermes's database.
-- When the summary doesn't fit, log lines other than user turns and failed results go first, oldest first; then whole list entries, so that those lines stay whole; and only then are they shortened. Blocked gives last. Each section says how many entries it left out. The price is list entries: under pressure the lists print far fewer than 0.4.5 did (in later compactions of real windows, 1,224 entries against 2,605). Because its earlier summaries keep more, a later summary has more to fit, and it sometimes shortens a user turn or failed result, or drops a failed result an earlier summary printed, that 0.4.5's own chain of summaries kept (28 of 26,158 later summaries on generated chains). Up to 0.4.5 user turns and failed results were cut first, and a summary whose lists alone were over the limit was cut in the middle ([section 6](docs/HOW-IT-WORKS.md#6-what-it-gives-up)).
-- A topic typed with `/compress <topic>` keeps the lines that match it the way user turns are kept. Hermes's own automatic focus hint is not used as a topic, because its everyday words matched so much of the log that user turns and failed results were cut instead ([section 6](docs/HOW-IT-WORKS.md#6-what-it-gives-up)).
+- It quotes and doesn't reason. There is no Key Decisions section. A reason survives as an excerpt of what the assistant wrote; when a text has to be cut, sentences with "because", "instead of" and the like are kept first.
+- "Fixed" means the same call later succeeded: the same tool on the same target. A fix that used a different command isn't paired with the failure.
+- "Failed" means a non-zero exit code, an error or `success: false` in the tool's result, a call that timed out or was refused, or an exit 0 that Hermes itself marks as masked by a pipe. A grep with no match or a diff that found a difference is not a failure.
+- A command started in the background reads `started in the background (proc_…)` until a process result or Hermes's completion notice says how it ended. If neither ever reaches the chat, it stays that way.
+- The summary has a size limit. When everything fits, it lists up to 40 files, 25 commands, 12 fixes and 20 error names. When it doesn't, requests, open failures, files and commands each get a share, newest first; list entries are left out whole and counted, and requests and failed results may be shortened ([section 6](docs/HOW-IT-WORKS.md#6-what-it-gives-up)). Anything left out is still in Hermes's database.
+- A topic typed with `/compress <topic>` keeps the lines that match it longer. A topic made of common words matches nearly everything and helps little.
 - The `[#N]` links help only if the agent calls `session_search`.
 - The prompt cache still resets after a compaction, as it does with stock Hermes.
-- A manual `/compress` sent from the Webapp or Desktop for a chat whose agent is loaded in the gateway is summarised by Hermes's stock compressor, with an LLM call, because Hermes hands that path only to engines that are not subclasses of its own compressor (`gateway/session_mutation_compress.py:210-212`, [Hermes issue #147875](https://github.com/NousResearch/hermes-agent/issues/147875)). Automatic compaction, `/compress` typed in a messaging chat (Discord and the like, also when it is opened in the Webapp) and a `/compress` of a chat with no loaded agent use vcc ([BACKLOG item 27](docs/BACKLOG.md)).
+- A manual `/compress` sent from the Webapp or Desktop for a chat whose agent is loaded in the gateway is summarised by Hermes's stock compressor, with an LLM call, because Hermes hands that path only to engines that are not subclasses of its own compressor (`gateway/session_mutation_compress.py:210-212`, [Hermes issue #147875](https://github.com/NousResearch/hermes-agent/issues/147875), fix proposed in [#172772](https://github.com/NousResearch/hermes-agent/pull/172772)). Automatic compaction, `/compress` typed in a messaging chat (Discord and the like, also when it is opened in the Webapp) and a `/compress` of a chat with no loaded agent use vcc ([BACKLOG item 27](docs/BACKLOG.md)).
 
 [Section 6](docs/HOW-IT-WORKS.md#6-what-it-gives-up) covers each of these in detail, and [BACKLOG item 27](docs/BACKLOG.md) the last one.
 
@@ -158,14 +157,13 @@ The full list, including the private Hermes internals the engine relies on, is i
 ```bash
 git clone https://github.com/danbiocchi/hermes-vcc-engine && cd hermes-vcc-engine
 uv venv --python 3.14 && uv pip install pytest
-.venv/bin/python -m pytest tests -q          # 549 tests; CI runs Python 3.11 to 3.14
+.venv/bin/python -m pytest tests -q          # 795 tests; CI runs Python 3.11 to 3.14
 
 PY=$(ls -d ~/.hermes/tools/python-*/bin/python3 | head -1)
 $PY -I bench/proofs.py --synthetic           # the log and the lists against the stored rows, with planted errors; CPU only
 $PY -I bench/bench.py --check-golden         # timings; fails if any output byte changed
-$PY -I bench/focus.py --synthetic            # what Hermes's automatic focus hint did to the log; no model
-$PY -I bench/chain.py                        # four compactions in a row: order, goal, counts; no model
-$PY -I bench/fit.py                          # lists over the size limit: whole entries, counts; no model
+$PY -I bench/chain.py                        # several compactions in a row against one: order, goal, counts; no model
+$PY -I bench/fit.py                          # what a summary under pressure still holds, next to another version; no model
 $PY -I bench/background.py                   # commands started in the background: what the summary says; no model
 $PY -I bench/idle_compaction.py              # is an idle chat under the threshold compacted: Hermes's gateway path; no model
 ```
@@ -182,4 +180,4 @@ The plugin is an independent, Hermes-specific implementation of the idea in [*Vi
 
 ## License
 
-Apache-2.0. `vcc/anchors.py` mirrors the structure of Hermes's anchor index builder (MIT); see [vcc/NOTICE](vcc/NOTICE).
+Apache-2.0.

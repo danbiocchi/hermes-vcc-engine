@@ -137,8 +137,8 @@ def test_compress_makes_no_llm_call_and_keeps_history_addressable(no_llm, monkey
     assert no_llm == []
     text = summary_of(eng, out)
     assert "vcc projection" in text
-    # the first user turn sits in Hermes's protected head; the goal is the first one compacted
-    assert "## Goal\nAudit the repo and clean up the logging module." in text
+    # the first user turn sits in Hermes's protected head, outside the window, and is the goal all the same
+    assert "## Goal\nThe build in ~/proj is red, please fix it and keep the public API unchanged." in text
     assert "→ fixed at [#" in text and "[#" in text
     # Hermes's own lean sections are still appended after ours
     assert "## User Messages (verbatim, newest first)" in text
@@ -201,11 +201,12 @@ def test_compress_hands_the_projector_the_original_tool_results(no_llm, monkeypa
 
 
 def test_iterative_compaction_takes_the_goal_from_the_first_request(no_llm):
-    """Hermes protects the first user turn at the first compaction only. At the second it is in the
-    window, and it is the Goal: up to 0.4.5 the Goal stayed the first user turn of the first window."""
+    """Hermes protects the first user turn at the first compaction, in front of the window. At the second it
+    is in the window. It is the Goal both times: up to 0.5.0 the first summary named the first user turn of
+    its window, and up to 0.4.5 the later ones kept that."""
     eng = make_engine()
     first = eng.compress(session(fix_the_build(), long_session(30, output_chars=800)), force=True)
-    assert "## Goal\nAudit the repo and clean up the logging module." in summary_of(eng, first)
+    assert "## Goal\nThe build in ~/proj is red, please fix it and keep the public API unchanged." in summary_of(eng, first)
     second = eng.compress(first + long_session(30, output_chars=800, seed=9) + [user("status?")], force=True)
     text = summary_of(eng, second)
     assert "## Goal\nThe build in ~/proj is red, please fix it and keep the public API unchanged." in text
@@ -320,7 +321,7 @@ def switch(monkeypatch, tmp_path):
 
     path = tmp_path / toggle.STATE_FILE
     monkeypatch.setattr(toggle, "state_path", lambda: path)
-    toggle._cache.update(key=None, value=None)
+    toggle._cache["entry"] = (None, None)
     return toggle.set_hosted_override
 
 
@@ -727,94 +728,17 @@ def test_vcc_command_through_the_webapp_dispatcher(sandbox_home, switch, monkeyp
         assert toggle.hosted_override() is None
 
 
-# ----------------------------------------------------------------------------- v0.2 fast anchors
+# ----------------------------------------------------------------------------- Hermes's own lean sections
 
-@pytest.fixture(autouse=True)
-def _fresh_fast_anchor_state():
-    import anchors
-    import engine
-
-    def reset():
-        engine._FAST_ANCHORS.update({"fixture_ok": None, "live_ok": False, "disabled": ""})
-        anchors._FOOTER = None
-
-    reset()
-    yield
-    reset()
-
-
-_T_ONE = session(fix_the_build(), long_session(60, output_chars=900))
-_T_TWO_A = long_session(40, output_chars=700, seed=3)
-_T_TWO_B = long_session(40, output_chars=700, seed=4) + [user("and now?")]
-
-
-def _summaries(fast: bool):
-    """Same transcripts every call (ids come from a global counter in transcripts.py)."""
-    import engine
-
-    engine._FAST_ANCHORS.update({"fixture_ok": None, "live_ok": False, "disabled": ""})
-    cfg = {"context": {"vcc": {"fast_anchors": fast}}}
-    first = make_engine(config=cfg)._generate_summary(list(_T_ONE))
-    two = make_engine(config=cfg)
-    a = two._generate_summary(list(_T_TWO_A))
-    b = two._generate_summary(list(_T_TWO_B))
-    return first, a, b
-
-
-def test_fast_anchors_change_no_output(no_llm):
-    assert _summaries(fast=True) == _summaries(fast=False)
-    assert no_llm == []
-
-
-def test_fast_anchor_path_is_actually_used():
-    import engine
-
-    eng = make_engine()
-    eng._generate_summary(session(fix_the_build(), long_session(30, output_chars=800)))
-    assert engine._FAST_ANCHORS["live_ok"] is True
-    assert eng.get_status()["vcc_fast_anchors"] == "on"
-
-
-def test_shadow_mismatch_turns_the_fast_path_off(monkeypatch, no_llm):
-    import anchors
-    import engine
-
-    expected = _summaries(fast=False)
-    real_build = anchors.build
-    monkeypatch.setattr(anchors, "build", lambda turns, cc=None: real_build(turns, cc) + "tampered")
-    engine._FAST_ANCHORS.update({"fixture_ok": True, "live_ok": False, "disabled": ""})
-    eng = make_engine()
-    out = eng._generate_summary(list(_T_ONE))
-    assert out == expected[0]
-    assert "differed" in engine._FAST_ANCHORS["disabled"]
-    assert eng.get_status()["vcc_fast_anchors"].startswith("off")
-    assert no_llm == []
-
-
-def test_fast_anchor_errors_never_reach_the_llm_fallback(monkeypatch, no_llm):
-    import anchors
-    import engine
-
-    expected = _summaries(fast=False)
-    monkeypatch.setattr(anchors, "build", lambda *a, **k: (_ for _ in ()).throw(MemoryError("boom")))
-    engine._FAST_ANCHORS.update({"fixture_ok": True, "live_ok": True, "disabled": ""})
-    eng = make_engine()
-    out = eng._generate_summary(list(_T_ONE))
-    assert out == expected[0]
-    assert eng._vcc_fallbacks == 0
-    assert no_llm == []
-
-
-def test_failed_self_check_keeps_hermes_builder(monkeypatch, no_llm):
-    import anchors
-    import engine
-
-    expected = _summaries(fast=False)
-    monkeypatch.setattr(anchors, "verify", lambda cc=None: False)
-    engine._FAST_ANCHORS.update({"fixture_ok": None, "live_ok": False, "disabled": ""})
-    eng = make_engine()
-    assert eng._generate_summary(list(_T_ONE)) == expected[0]
-    assert "self-check" in engine._FAST_ANCHORS["disabled"]
+def test_the_anchor_index_is_hermes_own(no_llm, cc):
+    """0.2 to 0.5 built it with a scanner of their own (anchors.py). The option for it is ignored now."""
+    turns = fix_the_build() + long_session(60, output_chars=900)
+    index = cc._redact_compaction_text(cc._build_anchor_index(turns)).strip()
+    assert index.startswith(cc._LEAN_ANCHOR_HEADING)
+    for config in ({}, {"context": {"vcc": {"fast_anchors": True}}}):
+        eng = make_engine(config=config)
+        assert index in eng._generate_summary(list(turns)) and eng._vcc_runs == 1
+        assert "vcc_fast_anchors" not in eng.get_status()
 
 
 def test_legacy_tail_mode_never_adds_an_anchor_section(cc):
@@ -1436,6 +1360,8 @@ def test_vcc_command_through_the_tui_and_desktop_backend(sandbox_home, switch, t
     assert toggle.hosted_override() is True
     assert ": ON (from config)" in tui_server._run_plugin_command(handler, "default", None)
     assert toggle.hosted_override() is None
+    assert "vcc is NOT in use" in tui_server._run_plugin_command(handler, "status", None)  # an empty profile
+    (tmp_path / "config.yaml").write_text("context:\n  engine: vcc\n")
     assert "Local models always use vcc." in tui_server._run_plugin_command(handler, "status", None)
 
 
@@ -1505,6 +1431,7 @@ def test_the_idle_hold_answers_hermes_idle_gate_and_nobody_else(idle_gate):
     # A real cooldown: everyone sees Hermes's state, at any size and with the opt-in.
     for tokens, config in ((250_000, IDLE_OFF), (410_000, IDLE_OFF), (250_000, IDLE_ON)):
         chat, warmer, eng = idle_chat(idle_gate, tokens, config)
+        eng.should_compress(1)  # the first question ends a pause of the summary model from before
         eng._summary_failure_cooldown_until = time.monotonic() + 60
         state = eng.get_active_compression_failure_cooldown()
         assert state["remaining_seconds"] > 0 and state != engine._IDLE_HOLD
@@ -2064,7 +1991,6 @@ def whole_lines(body, pattern):
 
 
 USER_LINE = r"\[#\d+\] user: "
-FAILED_LINE = r"\[#\d+\] ← \S+ ERROR"
 
 
 def test_the_hint_header_is_learned_from_hermes(cc):
@@ -2114,8 +2040,8 @@ def flooded_session(seed=0):
 
 @pytest.mark.parametrize("seed", [0, 1, 2, 3])
 def test_an_automatic_compaction_is_projected_as_if_no_focus_was_given(monkeypatch, cc, no_llm, seed):
-    """Hermes builds the hint itself and passes it on every automatic compaction. Used as a topic its
-    words mark most of the log as keep, and user turns and failed results are then cut to make room."""
+    """Hermes builds the hint itself and passes it on every automatic compaction. It is no topic of the
+    user's: its words ("recent", "user", "file") match most of a coding log."""
     import copy
 
     import engine
@@ -2138,79 +2064,16 @@ def test_an_automatic_compaction_is_projected_as_if_no_focus_was_given(monkeypat
     assert without_archive_list(summary) == without_archive_list(reference)
     assert call["body"] == seen[1]["body"]
 
-    # what the hint did as a topic on this very input, and why dropping its header words is not enough
-    def project(focus):
-        return engine.projector.project(call["turns"], **{**call["kwargs"], "focus": focus})
-
-    assert project(None) == call["body"]
-    everything = engine.projector.project(call["turns"], **{**call["kwargs"], "focus": None, "budget_chars": 10**9})
-    users, failed = whole_lines(everything, USER_LINE), whole_lines(everything, FAILED_LINE)
-    assert len(users) >= 10
-    # Up to Hermes v0.23.2 the summary step gets pruned turns, where most failed results are stubs or
-    # duplicate notes; from v0.23.3 it gets the originals, and this session has several failed results.
-    originals = hermes_archive() is not None
-    assert len(failed) >= 3 or not originals
-    as_topic, header_dropped = project(hints[0]), project(hints[0][len(HERMES_HINT_HEADER):])
-    for flooded in (as_topic, header_dropped):
-        assert len(flooded) <= 8000
-        lost = (len(users) - len(whole_lines(flooded, USER_LINE) & users)
-                + len(failed) - len(whole_lines(flooded, FAILED_LINE) & failed))
-        assert lost > 0  # a user turn or a failed result cut or gone
-        if originals:
-            assert len(whole_lines(flooded, FAILED_LINE) & failed) < len(failed)  # some cut or gone
-    assert whole_lines(call["body"], USER_LINE) == users
-    assert len(whole_lines(call["body"], FAILED_LINE)) == len(failed)   # every one there, whole or cut to 160 chars
-    assert no_llm == []
-
-
-def test_the_focus_measurement_compares_the_whole_change_with_an_older_checkout(monkeypatch, no_llm, capsys, tmp_path):
-    """``bench/focus.py --before``: the older checkout's projector on the same input, at the same budget."""
-    import argparse
-    import importlib.util
-    import sys
-
-    from conftest import HERMES_DIR
-
-    spec = importlib.util.spec_from_file_location("vcc_focus_before_under_test", ROOT / "bench" / "focus.py")
-    focus = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(focus)
-    monkeypatch.setenv("HERMES_HOME", os.environ["HERMES_HOME"])
-    monkeypatch.setattr(sys, "path", list(sys.path))
-    monkeypatch.chdir(os.getcwd())
-
-    def run(before):
-        rc = focus.run(argparse.Namespace(repo=str(ROOT), hermes_dir=str(HERMES_DIR), events="", synthetic=True,
-                                          before=str(before)))
-        return rc, json.loads(capsys.readouterr().out)["against_before"]
-
-    # This projector as the older one: given Hermes's hint as its focus, as every release up to 0.4.5 did.
-    rc, ours = run(ROOT)
-    assert rc == 0 and ours["windows"] == 4 and ours["failing_windows"] == [] and ours["outputs_over_budget"] == 0
-    assert not any(n for kind in ours["lines_lost"].values() for n in kind.values())
-    assert not any(ours["windows_worse"].values())
-    if hermes_archive() is not None:  # the hint as a topic drops user turns and cuts every failed result
-        assert ours["user_lines_whole"]["after"] > ours["user_lines_whole"]["before"]
-        assert ours["windows_better"]["user_whole"] == 2 and ours["windows_better"]["failed_whole"] == 4
-    # An older checkout that never cuts anything, and prints one user line this one has no message for:
-    # each window fails, by that line, followed by its ref (tests/test_bench.py checks more ways to fail).
-    older = tmp_path / "older" / "vcc"
-    older.mkdir(parents=True)
-    (older / "projector.py").write_text(
-        "import functools, importlib.util, sys\n"
-        f"spec = importlib.util.spec_from_file_location('vcc_real_projector', {str(ROOT / 'vcc' / 'projector.py')!r})\n"
-        "real = importlib.util.module_from_spec(spec)\nsys.modules['vcc_real_projector'] = real\n"
-        "spec.loader.exec_module(real)\n"
-        "globals().update({k: v for k, v in vars(real).items() if not k.startswith('__')})\n"
-        "def _project(turns, **kw):\n"
-        "    head, sep, log = real.project(turns, **{**kw, 'budget_chars': 10**9}).partition(real.LOG_HEADING + '\\n')\n"
-        "    return head + sep + log.replace('\\n', '\\n[#987654] user: only the older checkout printed this\\n', 1)\n"
-        "project = functools.wraps(real.project)(_project)\n",
-        encoding="utf-8")
-    rc, ours = run(older.parent)
-    assert rc == 1 and ours["failing_windows"] and sum(ours["windows_worse"].values()) >= len(ours["failing_windows"])
-    assert len(ours["failing_windows"]) == 4 and ours["lines_lost"]["user"] == {"dropped": 4, "cut": 0}
-    assert all(set(row) == {"window", "budget", "previous", "user", "failed", "failed_inherited", "blocked",
-                            "sections_chars"} for row in ours["failing_windows"])  # counts only
+    # as a topic the same hint would have changed the summary, and no user turn gives way to it
+    kwargs = {**call["kwargs"], "budget_chars": 10**9}
+    everything = engine.projector.project(call["turns"], **kwargs)
+    users = whole_lines(everything, USER_LINE)
+    assert engine.projector.project(call["turns"], **{**call["kwargs"], "focus": hints[0]}) != call["body"]
+    assert len(users) >= 10 and whole_lines(call["body"], USER_LINE) == users
+    # every failure is still told: open ones in Blocked, retried ones in Errors & Fixes or in its count
+    fitted, whole = (engine.projector.split_sections(text)[1] for text in (call["body"], everything))
+    assert fitted.get(engine.projector.BLOCKED_HEADING) == whole.get(engine.projector.BLOCKED_HEADING)
+    assert (engine.projector.FIXES_HEADING in fitted) == (engine.projector.FIXES_HEADING in whole)
     assert no_llm == []
 
 
@@ -2319,47 +2182,6 @@ def test_the_stock_summary_still_gets_hermes_hint(monkeypatch, cc):
     assert eng._vcc_fallbacks == 1 and "from the llm" in summary_of(eng, out)
     prompt = json.dumps(requests[0]["messages"])
     assert 'FOCUS TOPIC: \\"' + HERMES_HINT_HEADER.splitlines()[0] in prompt and FLOODING_TURN in prompt
-
-
-def test_the_focus_measurement_runs_through_the_engine_and_shows_the_gain(monkeypatch, no_llm, capsys):
-    """``bench/focus.py --synthetic`` as a user runs it: the hint as a topic costs user turns and failed
-    results, and what this engine passes the projector costs none of them."""
-    import argparse
-    import importlib.util
-    import sys
-
-    from conftest import HERMES_DIR
-
-    spec = importlib.util.spec_from_file_location("vcc_focus_under_test", ROOT / "bench" / "focus.py")
-    focus = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(focus)
-    monkeypatch.setenv("HERMES_HOME", os.environ["HERMES_HOME"])  # put back when the test ends
-    monkeypatch.setattr(sys, "path", list(sys.path))               # _setup adds to it
-    monkeypatch.chdir(os.getcwd())
-
-    rc = focus.run(argparse.Namespace(repo=str(ROOT), hermes_dir=str(HERMES_DIR), events="", synthetic=True, before=None))
-    report = json.loads(capsys.readouterr().out)
-    assert rc == 0 and "against_before" not in report
-    assert report["windows"] == report["windows_with_hermes_hint"] == 4 and report["windows_skipped"] == 0
-    before, after = report["hint_as_topic"], report["engine"]
-    assert after == report["no_focus"]
-    assert after["user_lines"]["whole"] == after["user_lines"]["of"] >= 40
-    for flooded in (before, report["hint_without_header"]):
-        assert (flooded["user_lines"]["whole"] < flooded["user_lines"]["of"]
-                or flooded["failed_result_lines"]["whole"] < flooded["failed_result_lines"]["of"])
-        assert flooded["user_lines"]["whole"] <= after["user_lines"]["whole"]
-        assert flooded["failed_result_lines"]["whole"] <= after["failed_result_lines"]["whole"]
-        assert (flooded["user_lines"]["whole"] + flooded["failed_result_lines"]["whole"]
-                < after["user_lines"]["whole"] + after["failed_result_lines"]["whole"])
-    if hermes_archive() is not None:  # Hermes v0.23.3 and later: the summary step reads the original results
-        assert before["user_lines"]["whole"] == 40 and before["user_lines"]["dropped"] == 4
-        assert before["failed_result_lines"]["whole"] == 0 < after["failed_result_lines"]["whole"]
-        assert after["failed_result_lines"]["whole"] == after["failed_result_lines"]["of"] == 19
-    assert all(report[name]["outputs_over_budget"] == 0 for name in focus.VARIANTS)
-    verdict = report["engine_against_hint_as_topic"]
-    assert not any(verdict["windows_worse"].values())
-    assert sum(verdict["windows_better"].values()) > 0
-    assert no_llm == []
 
 
 # ----------------------------------------------------------------------------- second and later compactions
@@ -2695,15 +2517,14 @@ def test_hermes_still_names_the_first_request_where_the_engine_keeps_the_later_o
     assert f"'{_FIRST}'" in tasks[1], f"Hermes now writes {tasks[1]!r} at the second compaction"
 
 
-def test_with_no_request_in_the_previous_summary_hermes_grounds_the_snapshot(no_llm):
-    """The first summary's turns held no user turn, so the session's first request is the latest before
-    the second compaction's window, and Hermes's grounding of the whole window names it, in its words."""
+def test_a_first_summary_with_no_request_in_its_window_names_the_one_in_front_of_it(no_llm):
+    """The first summary's turns held no user turn. The session's only request is in the protected head, and
+    both summaries name it. Up to 0.5.0 the first one said the session had no user-authored turns."""
     eng, tasks, _ = _second_compaction_with_only_the_head_in_the_window(with_later_request=False)
     import projector as p
 
     assert eng.get_status()["vcc_older_turns"] == 3
-    assert tasks[0] == p.NO_USER_TASK
-    assert tasks[1].startswith("User asked (deterministic") and f"'{_FIRST}'" in tasks[1]
+    assert p.NO_USER_TASK not in tasks and all(_FIRST in task for task in tasks)
 
 
 def test_the_chain_measurement_runs_through_the_engine(monkeypatch, no_llm, capsys):
@@ -2724,9 +2545,9 @@ def test_the_chain_measurement_runs_through_the_engine(monkeypatch, no_llm, caps
     for name in ("several_user_turns", "several_user_turns_ids_reissued", "one_request"):
         assert report[name]["summaries"] == 3
         assert report[name]["lines_out_of_order"] == report[name]["goal_is_not_the_first_request"] == 0
-    assert report["one_request"]["repeated_user_lines"] > 0  # Hermes's restated request, counted apart
-    assert report["resumed"]["goal_is_not_the_first_request"] == 3  # nothing is moved without proof
-    assert all(run["newer_lines_before_the_previous_summary"] == 0 for run in report.values())
+    assert report["resumed"]["lines_out_of_order"] == 3  # nothing is moved without proof
+    for key in ("newer_lines_before_the_previous_summary", "repeated_user_lines", "goal_is_not_the_first_request"):
+        assert all(run[key] == 0 for run in report.values()), key
     assert no_llm == []
 
 
@@ -2819,36 +2640,6 @@ def test_counts_of_entries_left_out_come_back_at_the_next_compress(monkeypatch, 
     assert no_llm == []
 
 
-def test_the_fit_measurement_runs_on_windows_through_the_engine(monkeypatch, no_llm, tmp_path):
-    """``bench/fit.py`` part 2 on two generated windows of one session: each alone, and both through
-    one engine, so the second summary is merged onto the first. Up to 0.4.5 both were cut blindly."""
-    import argparse
-
-    import engine as engine_mod
-
-    fit = load_fit()
-    window = session(stated_session(fit))
-    events = [{"sid": "fit-session", "ctx": 100_000, "convo": window}, {"sid": "fit-session", "ctx": 100_000, "convo": window}]
-    path = tmp_path / "events.json"
-    path.write_text(json.dumps(events), encoding="utf-8")
-    real_render = engine_mod.projector._render
-
-    # The engine of the other tests here: a small tail, so nearly the whole window is summarised.
-    report = fit.real_windows_part(argparse.Namespace(events=str(path), before=None), engine_mod, engine_mod.projector,
-                                   make_engine=lambda event: make_engine(config={"context": {"vcc": {"fallback_to_llm": False}}}))
-    assert engine_mod.projector._render is real_render
-    alone, chained = report["each_window_alone"], report["one_engine_per_session"]["context_100000"]
-    assert report["windows"] == 2 and report["one_engine_per_session"]["sessions"] == 1
-    assert alone["summaries"] == 2 and chained["first_compactions"]["summaries"] == chained["later_compactions"]["summaries"] == 1
-    for row in (alone, chained["first_compactions"], chained["later_compactions"]):
-        assert row["entries_gone"] > 0, "the windows no longer need step 4; this test measures nothing"
-        assert row["last_resort_reached"] == row["headings_lost"] == row["summaries_over_budget"] == 0
-        assert row["in_the_wrong_form"] == row["not_whole_or_not_in_place"] == row["gone_without_a_count"] == 0
-    assert chained["later_compactions"]["entries_gone"] >= chained["first_compactions"]["entries_gone"]
-    assert fit.failed_checks({"real_windows": report}) == []
-    assert no_llm == []
-
-
 def test_the_proof_runs_on_windows_through_the_engine(monkeypatch, no_llm, capsys, tmp_path):
     """``bench/proofs.py --windows`` as a user runs it, on two generated windows: a first compaction,
     and one that carries the summary of the first. Section entries are checked against the rows
@@ -2867,7 +2658,7 @@ def test_the_proof_runs_on_windows_through_the_engine(monkeypatch, no_llm, capsy
     eng = make_engine(config={"context": {"vcc": {"fallback_to_llm": False}}}, config_context_length=16_000)
     later = eng.compress(copy.deepcopy(window), force=True) + long_session(40, output_chars=1500, seed=3) + [user("and the docs")]
     path = tmp_path / "events.json"
-    path.write_text(json.dumps([{"sid": "proof-session", "ctx": 16_000, "convo": convo} for convo in (window, later)]),
+    path.write_text(json.dumps([{"sid": "proof-session", "ctx": 48_000, "convo": convo} for convo in (window, later)]),
                     encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", os.environ["HERMES_HOME"])  # put back when the test ends
     monkeypatch.setattr(sys, "path", list(sys.path))               # _setup adds to it
@@ -2880,25 +2671,21 @@ def test_the_proof_runs_on_windows_through_the_engine(monkeypatch, no_llm, capsy
     run = report["as_run"]
     assert run["with_a_previous_summary"] == run["with_a_previous_vcc_summary"] == 1
     assert run["over_budget"] == run["headings_lost"] == 0
-    assert sum(run["fit_step_reached"].values()) == 2
-    # From Hermes v0.23.3 the summary step reads the original tool results, and the second window has to
-    # go past fit step 1. Up to v0.23.2 it reads them pruned to one-line stubs, and both windows may fit.
+    # From Hermes v0.23.3 the summary step reads the original tool results, and the second window does not
+    # fit whole. Up to v0.23.2 it reads them pruned to one-line stubs, and both windows may fit.
     if hermes_archive() is not None:
-        assert run["windows_past_step_1"] >= 1
-    # At this budget the inherited entries left are commands; tests/test_bench.py has a window whose
-    # inherited files are counted (test_a_window_with_a_previous_summary_is_checked_without_it).
-    assert sum(run["entries_from_the_previous_summary_not_checkable"].values()) > 0
+        assert run["shortened_to_fit"] >= 1
+    assert all(run["entries_from_the_previous_summary_not_checkable"][kind] > 0 for kind in ("commands", "files"))
     users = run["user_turns"]
     assert users["of"] == users["full_text_in_the_final_summary_message"] >= users["full_text_in_the_vcc_body"] > 0
-    checked = report["sections_without_the_previous_summary"]
+    checked = report["without_the_previous_summary"]
     assert checked["failures"] == [] and all(checked[name]["mismatched"] == 0 for name in proofs.SECTION_COUNTS)
     assert checked["commands"]["verified"] > 0 and checked["files"]["verified"] > 0
     # Pruned turns (up to v0.23.2) keep fewer of the file paths the tool results name, and a stub
     # gives no error text, so no failure is paired with a fix.
     if hermes_archive() is not None:  # (Relevant Files leaves entries out first, for the lines that must stay)
         assert checked["files"]["verified"] > 10 and checked["fixes"]["verified"] > 0
-    log = report["log_without_the_previous_summary"]
-    assert log["verified"] == log["log_lines"] > 0
+    assert checked["log"]["verified"] > 0
     # counts and positions only: nothing of the windows is printed
     assert "reports" not in out and "pytest" not in out and "/home/u" not in out
     assert no_llm == []
@@ -3011,7 +2798,7 @@ def test_hermes_answers_a_background_start_in_the_shape_the_projector_reads(monk
     assert bench.START_OUTPUT == projector._BACKGROUND_STARTED == data["output"]
     read = projector._result_from(json.dumps(data), projector.Limits(), projector._SHELL)
     assert (read.ok, read.status, read.started, read.session) == (True, "exit 0", True, sid)
-    assert projector._outcome(read) == "started in the background"
+    assert projector._outcome(read) == f"started in the background ({sid})"
 
 
 def test_hermes_answers_a_command_ending_in_an_ampersand_in_the_same_shape(monkeypatch):
@@ -3115,7 +2902,7 @@ def test_hermes_wait_timeout_and_kill_of_a_running_process_are_the_shapes_the_pr
 
 def test_a_background_command_is_summarised_from_hermes_own_results(monkeypatch, no_llm):
     """Hermes's own start and exit results, through ``compress()``: the failed command is listed as
-    failed and is in Blocked under the wait that reported it, the one never asked about is listed as started."""
+    failed and is in Blocked under its own name, the one never asked about is listed as started."""
     import projector
 
     registry = hermes_registry()
@@ -3149,15 +2936,16 @@ def test_a_background_command_is_summarised_from_hermes_own_results(monkeypatch,
     starts = [m["content"] for m in seen[0]["turns"] if m.get("tool_call_id") in ("b1", "b2", "b3")]
     if not any("Background process started" in content for content in starts):
         # Up to Hermes v0.23.2 the summary step is handed Hermes's one-line stub in place of an old
-        # tool result. The start is then not there to recognise and reads as it did before.
+        # tool result. The start is then not there to recognise, and its exit 0 reads as the command's.
+        # The failure that the wait reported has to be told all the same.
         assert hermes_archive() is None and all(content.startswith("[terminal] ran `") for content in starts)
-        assert any(entry.startswith("`pytest -q tests/` — succeeded (exit 0)") for entry in commands)
+        assert any(entry.startswith("`pytest -q tests/` — ") and "failed (exit 1)" in entry for entry in commands)
         return
     assert "`pytest -q tests/` — failed (exit 1)" in commands
     assert "`make build` — succeeded (exit 0)" in commands
-    assert "`python -m http.server 8123` — started in the background" in commands
-    blocked = [b for b in projector._bullets(sections.get(projector.BLOCKED_HEADING, "")) if tests in b]
-    assert len(blocked) == 1 and f"process_manage `wait {tests}` — ERROR exit 1: 3 failed, 45 passed" in blocked[0]
+    assert any(re.fullmatch(r"`python -m http\.server 8123` — started in the background \(proc_\w+\)", c) for c in commands)
+    blocked = [b for b in projector._bullets(sections.get(projector.BLOCKED_HEADING, "")) if "pytest -q tests/" in b]
+    assert len(blocked) == 1 and "terminal `pytest -q tests/` — ERROR exit 1: 3 failed, 45 passed" in blocked[0]
 
 
 def test_hermes_still_answers_a_command_moved_to_the_background_mid_run_in_the_shape_the_projector_reads():
@@ -3175,4 +2963,691 @@ def test_hermes_still_answers_a_command_moved_to_the_background_mid_run_in_the_s
     read = projector._result_from(json.dumps(bench.moved("proc_4dae56ca81f6", "collecting ...")), projector.Limits(),
                                   projector._SHELL)
     assert (read.ok, read.status, read.started, read.session) == (True, "ok", False, "proc_4dae56ca81f6")
-    assert projector._outcome(read) == "ran (no exit code)"
+    assert projector._outcome(read) == "started in the background (proc_4dae56ca81f6)"
+
+
+# ----------------------------------------------------------------------------- 0.6.0: the budget, Hermes's own limits
+
+LOCAL_URL = "http://127.0.0.1:8080/v1"
+HOSTED = dict(model="claude", context_length=98_304, base_url="https://api.anthropic.com", provider="anthropic")
+
+
+def carried_chars(summary):
+    """What a previous summary hands on: every section but the ones Hermes builds again at each compaction."""
+    import projector
+
+    preamble, sections = projector.split_sections(summary)
+    return len(preamble) + sum(len(heading) + 1 + len(text) for heading, text in sections.items()
+                               if heading not in projector._HERMES_LEAN_HEADINGS)
+
+
+def test_the_budget_counts_what_the_previous_summary_carries(monkeypatch, no_llm):
+    """Hermes scales the summary budget with the turns of one compaction. A small second compaction then
+    had to fit the whole session's summary into the minimum (0.5.0)."""
+    import projector
+
+    eng = make_engine(config_context_length=98_304)
+    few = long_session(6, output_chars=400)
+    alone = eng._vcc_budget_chars(few)
+    first = projector.project(long_session(150, output_chars=900), budget_chars=8_000)
+    lean = "\n\n## User Messages (verbatim, newest first)\n" + "> x\n" * 3_000
+    assert eng._vcc_budget_chars(few, first) == (alone // 4 + carried_chars(first) // 4) * 4
+    assert eng._vcc_budget_chars(few, first + lean) == eng._vcc_budget_chars(few, first)  # rebuilt, not carried
+    assert eng._vcc_budget_chars(few, "") == eng._vcc_budget_chars(few, None) == alone
+    # Hermes's own ceiling (5% of the window) still holds, with and without a previous summary.
+    ceiling = int(98_304 * 0.05) * 4
+    many = long_session(300, output_chars=3000)
+    assert eng._vcc_budget_chars(many) == eng._vcc_budget_chars(many, first) == ceiling
+    assert eng._vcc_budget_chars(few, projector.project(many, budget_chars=30_000)) == ceiling
+
+    # Through the engine: the budget the projector gets at a small second compaction.
+    seen = spy_on_projector(monkeypatch)
+    eng._previous_summary = first
+    eng._generate_summary(few)
+    assert seen[-1]["budget"] == (alone // 4 + carried_chars(first) // 4) * 4
+
+
+@pytest.mark.parametrize("counter,value", [("_fallback_compression_streak", 2), ("_ineffective_compression_count", 1)],
+                         ids=["the summary model failed twice", "the last compaction reclaimed too little"])
+def test_hermes_does_not_skip_a_projection_to_save_a_model_call(no_llm, switch, counter, value):
+    """Hermes skips the summary step in two cases to save a call to the summary model, and puts a static
+    notice in its place. A projection calls no model."""
+    messages = session(fix_the_build(), long_session(12, output_chars=200), [user("go on")])
+    eng = make_engine()
+    eng.update_model(model="qwen", context_length=98_304, base_url=LOCAL_URL, provider="custom")
+    eng.tail_token_budget = 50
+    setattr(eng, counter, value)
+    out = eng.compress(copy.deepcopy(messages))  # not forced: Hermes skips only automatic compactions
+    assert eng._vcc_runs == 1 and "## Detailed Session Log" in summary_of(eng, out) and no_llm == []
+
+    # Where Hermes writes the summary, its own rules stand.
+    switch(False)
+    stock = make_engine()
+    stock.update_model(**HOSTED)
+    stock.tail_token_budget = 50
+    setattr(stock, counter, value)
+    out = stock.compress(copy.deepcopy(messages))
+    assert stock._vcc_runs == 0 and stock._last_feasibility_skip is True and no_llm == []
+
+
+def test_a_new_agent_reads_the_config_as_it_is_now(monkeypatch):
+    """Hermes loads the plugin once per process and clones the engine for each agent. The clone kept the
+    config of the first load, so an edit of config.yaml needed a restart; Hermes's own compressor does not."""
+    import toggle
+
+    now = {"compression": {"threshold_tokens": 60_000}, "context": {"vcc": {"cold_cache_prune": False}}}
+    monkeypatch.setattr(toggle, "load_config", lambda: copy.deepcopy(now))
+    import engine
+
+    loaded = engine.VccEngine(config_context_length=98_304)
+    assert loaded.clone_for_agent().threshold_tokens == 60_000
+    now["compression"]["threshold_tokens"], now["context"]["vcc"]["cold_cache_prune"] = 50_000, True
+    twin = loaded.clone_for_agent()
+    assert twin.threshold_tokens == 50_000 and twin._vcc_options["cold_cache_prune"] is True
+    assert twin.clone_for_agent().threshold_tokens == 50_000  # and a clone of a clone reads it too
+    now["compression"]["threshold_tokens"] = 40_000
+    assert twin.clone_for_agent().threshold_tokens == 40_000
+    # An engine built with a config of its own (tests, the benchmark) hands on that one.
+    given = engine.VccEngine(config={"compression": {"threshold_tokens": 55_000}}, config_context_length=98_304)
+    assert given.clone_for_agent().threshold_tokens == 55_000
+
+
+def run_hermes_feasibility_lowering(eng, aux_context):
+    """What Hermes does at the start of a session when the summary model's window is under the trigger."""
+    from unittest.mock import MagicMock  # the ways it tells the user about it differ between releases
+
+    import agent.conversation_compression as conv
+
+    agent = MagicMock(context_compressor=eng, model=eng.model, provider=eng.provider, base_url=eng.base_url)
+    conv._lower_threshold_to_aux_context(agent, aux_model="small", aux_context=aux_context, aux_provider="custom",
+                                         aux_base_url="http://aux.example/v1")
+
+
+def test_hermes_feasibility_check_does_not_lower_the_trigger_of_an_engaged_engine(switch):
+    """It writes the lowered trigger straight into the engine. 0.5.0 answered None for the ceiling and kept
+    the lowered trigger: a local model with 262K compacted at the summary model's 64K."""
+    eng = make_engine()
+    eng.update_model(model="qwen", context_length=262_144, base_url=LOCAL_URL, provider="custom")
+    before = (eng.threshold_tokens, eng.threshold_percent, eng.tail_token_budget)
+    assert eng.should_compress(1) is False
+    eng._record_compression_failure_cooldown(600, "host timeout")
+    run_hermes_feasibility_lowering(eng, 65_536)
+    assert eng.should_compress(100_000) is False
+    assert (eng.threshold_tokens, eng.threshold_percent, eng.tail_token_budget) == before
+    # The trigger is what was out of date, not who writes the summary: a real cooldown stays.
+    assert eng.get_active_compression_failure_cooldown()["error"] == "host timeout"
+
+    # Hermes's own summaries: its limit stands, and /vcc on takes it off again.
+    switch(False)
+    hosted = make_engine()
+    hosted.update_model(**{**HOSTED, "context_length": 1_000_000})
+    uncapped = hosted.threshold_tokens
+    run_hermes_feasibility_lowering(hosted, 200_000)
+    hosted.should_compress(1_000)
+    assert hosted.threshold_tokens == 200_000 < uncapped
+    switch(True)
+    hosted.should_compress(1_000)
+    assert hosted.threshold_tokens == uncapped
+    switch(False)
+    hosted.should_compress(1_000)
+    assert hosted.threshold_tokens == 200_000
+
+
+def test_vcc_on_ends_the_cooldown_of_the_summary_model(switch):
+    """The summary model failed and Hermes waits before it tries again. A projection has nothing to wait for."""
+    switch(False)
+    eng = make_engine()
+    eng.update_model(**HOSTED)
+    eng._record_compression_failure_cooldown(600, "503 from the summary model")
+    assert eng.get_active_compression_failure_cooldown()["error"] == "503 from the summary model"
+    switch(True)
+    # Hermes asks for the cooldown before it asks should_compress.
+    assert eng.get_active_compression_failure_cooldown() is None
+    assert eng.should_compress(90_000) is True
+    # A cooldown recorded while vcc writes the summaries is Hermes's to end.
+    eng._record_compression_failure_cooldown(600, "host timeout")
+    assert eng.get_active_compression_failure_cooldown()["error"] == "host timeout"
+    assert eng.should_compress(90_000) is False
+
+
+def test_a_summary_hermes_prepared_ahead_is_not_used_while_vcc_writes_them(switch):
+    """Hermes (v0.23 and later) can write a summary ahead of the compaction with its summary model. After
+    /vcc on the next compaction used that one."""
+    state = object()
+    switch(False)
+    eng = make_engine()
+    eng.update_model(**HOSTED)
+    eng.prepared_compaction = state
+    assert eng.prepared_compaction is state
+    switch(True)
+    assert eng.prepared_compaction is None and copy.copy(eng).prepared_compaction is None
+    switch(False)
+    assert eng.prepared_compaction is state
+    assert make_engine().prepared_compaction is None
+
+
+def test_vcc_on_after_hermes_prepared_a_summary_projects(monkeypatch, cc, switch):
+    """The same through Hermes's own code: prepare at 88% of the trigger, then /vcc on, then compact."""
+    prepared = pytest.importorskip("agent.prepared_compaction")
+    from types import SimpleNamespace as NS
+
+    from agent.model_metadata import estimate_messages_tokens_rough as estimate
+
+    calls = []
+    monkeypatch.setattr(cc, "call_llm", lambda *a, **k: calls.append(1) or NS(usage=None, choices=[NS(
+        finish_reason="stop", message=NS(content="## Goal\nWRITTEN AHEAD\n\n## Completed Actions\n1. x\n" + "detail " * 200))]))
+    switch(False)
+    eng = make_engine(protect_first_n=3, protect_last_n=20)
+    eng.update_model(**HOSTED)
+    eng.prepared_compaction = prepared.PreparedCompaction()
+    eng.bind_session_state(None, "s1")
+    agent = NS(context_compressor=eng, compression_enabled=True, _persist_disabled=False, api_mode="chat_completions",
+               platform="webui", _delegate_depth=0, model="claude", provider="anthropic", api_key="",
+               base_url="https://api.anthropic.com")
+    messages, tokens, thread = session([user("Audit the repository.")]), 0, None
+    for i in range(400):
+        messages += terminal_turn(f"c{i}", f"pytest -q {i}", f"line {i} of the log\n" * 100)
+        tokens = 20_000 + estimate(messages)
+        eng.update_from_response({"prompt_tokens": tokens, "completion_tokens": 5, "total_tokens": tokens + 5})
+        thread = prepared.maybe_prepare(agent, messages, origin="tool-batch")
+        if thread is not None:
+            thread.join()
+            break
+        if eng.should_compress(tokens):
+            break
+    if thread is None:
+        pytest.skip("this Hermes prepared nothing here")
+    assert calls
+    switch(True)
+    text = summary_of(eng, eng.compress(messages, current_tokens=tokens))
+    assert "WRITTEN AHEAD" not in text and "## Detailed Session Log" in text and eng._vcc_runs == 1
+
+
+# ----------------------------------------------------------------------------- 0.6.0: redaction
+
+KEY_WORDS = "RSA PRIVATE " + "KEY"  # in two parts, so no scanner takes this file for one that holds a key
+
+
+def failed_with(text, call_id="mcp1"):
+    return [assistant("", [call(call_id, "mcp_docs_get", url="https://x.example")]),
+            result(call_id, {"error": text}, "mcp_docs_get")]
+
+
+def test_a_quoted_key_marker_does_not_erase_the_summary(no_llm, cc):
+    """Hermes masks everything from a BEGIN to the next END line of a private key. A failed result is printed
+    in Blocked and again in the log: with an END and a BEGIN in its text, all that is between the two entries
+    was masked as one key, headings included, and the next compaction took the rest for a foreign summary."""
+    import projector
+
+    poison = f"404 -----END {KEY_WORDS}----- see docs -----BEGIN {KEY_WORDS}-----"
+    turns = ([user("Migrate the billing service. Never touch the prod database.")] + failed_with(poison)
+             + terminal_turn("t1", "pytest -q tests/billing", "2 failed", 1) + [user("Use port 5433.")]
+             + [assistant("", [call("w1", "write_file", path="/srv/app/billing/db.py")]),
+                result("w1", {"bytes_written": 10}, "write_file")] + terminal_turn("t2", "git status", "clean"))
+    eng = make_engine(config_context_length=98_304)
+    eng._generate_summary(turns)
+    first = eng._previous_summary
+    eng._generate_summary([user("Now write the release notes.")] + terminal_turn("t3", "git log -1", "abc"))
+    for summary in (first, eng._previous_summary):
+        sections = projector.split_sections(summary)[1]
+        assert "db.py" in sections[projector.FILES_HEADING] and "git status" in sections[projector.COMMANDS_HEADING]
+        assert "user: Use port 5433." in sections[projector.LOG_HEADING]
+        assert projector.LOG_MARKER in sections[projector.LOG_HEADING]
+    assert eng._vcc_fallbacks == 0
+
+
+def test_lines_are_redacted_one_by_one_only_when_redaction_would_join_them(cc):
+    import engine
+
+    redact, key = cc._redact_compaction_text, "sk-" + "a1B2c3D4e5F6g7H8" * 3
+    plain = f"## Goal\nuse {key}\n\n## Blocked\n- none"
+    assert engine._redact_lines(redact, plain) == redact(plain) and key not in engine._redact_lines(redact, plain)
+    crossing = f"## Goal\nsee -----BEGIN {KEY_WORDS}-----\n\n## Commands Run\n- `make` {key}\n- -----END {KEY_WORDS}-----"
+    assert "## Commands Run" not in redact(crossing)
+    out = engine._redact_lines(redact, crossing)
+    assert out.count("\n") == crossing.count("\n") and "## Commands Run\n- `make`" in out and key not in out
+
+
+def test_a_key_in_a_foreign_summary_or_a_memory_note_is_masked_whole(monkeypatch, no_llm):
+    """Only vcc's own summary is one entry per line. In another text a key block stands on lines of its own,
+    and masked line by line its body would stay readable."""
+    body = "MIIEowIBAAKCAQEAq7bZ1xKf\nV9s8Yw3kQm2Lr5Tn0PzXcJhG\n"
+    block = f"-----BEGIN {KEY_WORDS}-----\n{body}-----END {KEY_WORDS}-----"
+    seen = spy_on_projector(monkeypatch)
+    eng = make_engine()
+    eng._previous_summary = f"## Goal\nDeploy.\n\n## Critical Context\n{block}\nDone."
+    eng._generate_summary([user("go on")] + terminal_turn("t1", "ls", "a"), memory_context=f"Key on file:\n{block}\nend of note")
+    (call_,) = seen
+    for text in (call_["kwargs"]["previous"], call_["kwargs"]["memory_context"], call_["body"], eng._previous_summary):
+        assert "MIIEowIBAAKCAQEAq7bZ1xKf" not in text and "V9s8Yw3kQm2Lr5Tn0PzXcJhG" not in text
+    assert "end of note" in call_["kwargs"]["memory_context"]
+
+
+def test_the_projector_gets_hermes_redactor(monkeypatch, no_llm, cc):
+    """It redacts before it cuts a text and before it compares commands, so the redactor must give the same
+    result for a text it has already masked."""
+    seen = spy_on_projector(monkeypatch)
+    eng = make_engine()
+    eng._generate_summary(fix_the_build())
+    redact = seen[-1]["kwargs"]["limits"].redact
+    token = "ghp_" + "aB3dE6gH9jK2mN5pQ8sT1vW4yZ7cF0hJ3kL6"
+    for text in (f"GH_TOKEN={token} gh pr create --fill", f"curl -H 'Authorization: Bearer {token}' https://x.example",
+                 "psql postgresql://app:hunter2secret@db/app -f migrate.sql", "make test"):
+        once = redact(text)
+        assert redact(once) == once == cc._redact_compaction_text(once)
+        assert token not in once and "hunter2secret" not in once
+    assert redact("make test") == "make test"
+
+
+def test_the_engines_own_last_summary_is_not_redacted_again(monkeypatch, no_llm, cc):
+    """It was redacted when it was written. A summary from anywhere else is redacted before it is read."""
+    redacted, real = [], cc._redact_compaction_text
+    monkeypatch.setattr(cc, "_redact_compaction_text", lambda text, *a, **k: redacted.append(text) or real(text, *a, **k))
+    eng = make_engine(config_context_length=98_304)
+    eng._generate_summary(fix_the_build() + long_session(40, output_chars=300))
+    first = eng._previous_summary
+    redacted.clear()
+    eng._generate_summary([user("status?")] + terminal_turn("t9", "git status", "clean"))
+    assert first not in redacted and eng._vcc_runs == 2
+    other = make_engine(config_context_length=98_304)  # after a restart the summary comes from the session's rows
+    other._previous_summary = first
+    redacted.clear()
+    other._generate_summary([user("status?")] + terminal_turn("t9", "git status", "clean"))
+    assert first in redacted
+
+
+# ----------------------------------------------------------------------------- 0.6.0: what the user said
+
+def test_a_request_in_the_protected_head_reaches_the_projector(monkeypatch, no_llm):
+    """Hermes keeps the first rows of a session out of the window. With the only request among them, a first
+    summary said the session had no user-authored turns (0.5.0)."""
+    import projector
+
+    seen = spy_on_projector(monkeypatch)
+    eng = make_engine()
+    work = [row for i in range(30) for row in terminal_turn(f"c{i}", f"make target_{i}", "ok " * 300)]
+    out = eng.compress(session([user("Audit the repo and report.")], work), force=True)
+    (first,) = seen
+    assert not any(row["role"] == "user" for row in first["turns"])
+    assert [row["content"] for row in first["kwargs"]["head_requests"]] == ["Audit the repo and report."]
+    sections = projector.split_sections(summary_of(eng, out))[1]
+    assert "Audit the repo and report." in sections[projector.GOAL_HEADING]
+    assert "Audit the repo and report." in sections[projector.TASK_HEADING]
+    assert projector.NO_USER_TASK not in summary_of(eng, out)
+
+    eng._generate_summary(work)  # a call with no scan of its own has no head
+    assert list(seen[-1]["kwargs"]["head_requests"]) == []
+
+
+def test_only_real_requests_of_the_head_are_handed_over(monkeypatch, no_llm):
+    seen = spy_on_projector(monkeypatch)
+    eng = make_engine(protect_first_n=4)
+    marker = {"role": "user", "content": "[Runtime note: the terminal was restarted]", "_row_id": 5}
+    monkeypatch.setattr(type(eng), "_is_synthetic_compression_user_turn",
+                        staticmethod(lambda m: m.get("_row_id") == 5))
+    work = [row for i in range(30) for row in terminal_turn(f"c{i}", f"make target_{i}", "ok " * 300)]
+    eng.compress(session([user("First request."), marker, assistant("On it."), user("  ")], work), force=True)
+    assert [row["content"] for row in seen[0]["kwargs"]["head_requests"]] == ["First request."]
+
+
+def test_the_projector_gets_the_users_own_words(monkeypatch, no_llm, cc):
+    """Hermes frames what a user sends during a turn (/steer), a request it restates after a compaction and
+    a /skill turn. None of those frames are the user's words."""
+    from agent.prompt_builder import format_steer_marker
+
+    import engine
+
+    seen = spy_on_projector(monkeypatch)
+    make_engine()._generate_summary(fix_the_build())
+    words = seen[-1]["kwargs"]["user_text"]
+    steer = format_steer_marker("Use port 5433.\nNot 5432.")
+    assert words(steer.lstrip()).strip() == "Use port 5433.\nNot 5432."
+    assert words("Fix the login page." + steer).split() == "Fix the login page. Use port 5433. Not 5432.".split()
+    assert words(steer.lstrip() + steer).count("Use port 5433.") == 2
+    restated = cc._INFLIGHT_TASK_REPLAY_HEADER + "\n" + "  Fix the login page."
+    assert words(restated) == "  Fix the login page."
+    assert words(cc._INFLIGHT_TASK_REPLAY_HEADER + "\n" + restated) == "  Fix the login page."
+    assert words(cc._INFLIGHT_TASK_REPLAY_HEADER + "\n" + steer.lstrip()).strip() == "Use port 5433.\nNot 5432."
+
+    skill = ('[IMPORTANT: The user has invoked the "release-notes" skill, indicating they want you to follow its '
+             "instructions. The full skill content is loaded below.]\n\n# Release notes\nRead the log first.\n\n"
+             "The user has provided the following instruction alongside the skill invocation: for version 2.1")
+    assert words(skill) == "/release-notes for version 2.1"
+    assert words(skill.partition("\n\nThe user has provided")[0]) == "/release-notes"
+
+    # Text that is not one of Hermes's frames stays as it is.
+    for text in ("Fix the login page.", "", '[IMPORTANT: The "config" file is broken] please fix it',
+                 f"What does {cc._INFLIGHT_TASK_REPLAY_HEADER} mean?", "[OUT-OF-BAND USER MESSAGE without an end]\nhello"):
+        assert words(text) == text
+    # And so does everything when Hermes's helpers are gone or fail.
+    monkeypatch.delattr(cc, "_INFLIGHT_TASK_REPLAY_HEADER")
+    monkeypatch.setattr(cc, "_typed_user_text", lambda text: 1 / 0, raising=False)
+    assert engine._user_text(skill) == skill and engine._user_text(restated) == restated
+
+
+def test_hermes_own_nudges_are_not_the_users_request(no_llm):
+    import projector
+    from agent.conversation_loop import _EMPTY_TOOL_RESPONSE_NUDGE as nudge
+
+    eng = make_engine()
+    out = eng._generate_summary([user("fix the login page")] + terminal_turn("a", "make", "ok") + [user(nudge)])
+    ours = projector.split_sections(out)[1]
+    assert eng._vcc_runs == 1 and nudge[:40] not in ours[projector.LOG_HEADING] + ours[projector.TASK_HEADING]
+    assert "fix the login page" in ours[projector.TASK_HEADING]
+
+
+# ----------------------------------------------------------------------------- 0.6.0: rows Hermes hands over incomplete
+
+def test_calls_in_the_row_that_carries_the_summary_are_not_lost(monkeypatch, no_llm):
+    """Hermes can merge the summary into the first row of the tail. When that is an assistant row with tool
+    calls and no text, the next compaction takes the whole row for the old summary and drops its calls:
+    their results then arrive with no call, so a failed command had no name."""
+    seen = spy_on_projector(monkeypatch)
+    eng = make_engine(protect_first_n=3, config_context_length=98_304)
+    eng.tail_token_budget = 60
+    rows = [user("Fix the build.")] + terminal_turn("k0", "ls", "a")
+    for i in range(1, 20):
+        rows += terminal_turn(f"k{i}", f"sed -n {i}p f", "x" * 400)
+    rows += terminal_turn("k20", "make test", "E KeyError: 'x' " + "x" * 380, 1)  # becomes the first tail row
+    out = eng.compress(session(rows, [assistant("One test fails. I will look at it.")]), force=True)
+    (carrier,) = [m for m in out if eng._is_context_summary_message(m)]
+    if not (carrier["role"] == "assistant" and carrier.get("tool_calls")):
+        # This Hermes put the summary in a row of its own; build the row an older one leaves.
+        at = out.index(carrier)
+        if not out[at + 1].get("tool_calls"):
+            pytest.skip("this Hermes keeps no tool call behind the summary")
+        out[at:at + 2] = [{**out[at + 1], "content": carrier["content"],
+                           **{k: v for k, v in carrier.items() if k.startswith("_") and k != "_row_id"}}]
+        (carrier,) = [m for m in out if eng._is_context_summary_message(m)]
+    ids = {tc["id"] for tc in carrier["tool_calls"]}
+    out += [user("go on")] + terminal_turn("k30", "make test", "12 passed")
+    for i in range(31, 45):
+        out += terminal_turn(f"k{i}", f"sed -n {i}p f", "x" * 400)
+    kept = copy.deepcopy(out)
+    text = summary_of(eng, eng.compress(out + [assistant("All green."), user("thanks, next")], force=True))
+    turns = seen[-1]["turns"]
+    assert_tool_pairs_intact(turns)
+    (row,) = [m for m in turns if ids & {tc["id"] for tc in m.get("tool_calls") or ()}]
+    assert row["content"] == "" and out[:len(kept)] == kept  # the calls alone, and Hermes's own rows untouched
+    # The projector can therefore pair the failed run with the later one that fixed it.
+    assert "## Errors & Fixes\n" in text and "`make test`" in text.split("## Errors & Fixes\n")[1].split("\n## ")[0]
+
+
+def stored_session(tmp_path, rows):
+    """``rows`` in a Hermes session database of their own, and an engine bound to it as Hermes binds one."""
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # hermes_state is deprecated in v1.0; plugin engines are still given it
+        import hermes_state
+
+        db = hermes_state.SessionDB(tmp_path / "state.db")
+        db.create_session("s1", "telegram")
+        for m in rows:
+            db.append_message("s1", m["role"], content=m.get("content"), tool_calls=m.get("tool_calls"),
+                              tool_call_id=m.get("tool_call_id"), tool_name=m.get("tool_name"))
+    eng = make_engine(config_context_length=98_304)
+    eng.bind_session_state(session_db=db, session_id="s1")
+    return db, eng
+
+
+def test_refs_are_real_for_a_chat_loaded_without_row_ids(monkeypatch, no_llm, tmp_path):
+    """The messaging gateway and the API server load a chat's history without row ids. Every log line then
+    carried a position ([t12]) that no session_search call can open."""
+    import projector
+
+    seen = spy_on_projector(monkeypatch)
+    db, eng = stored_session(tmp_path, fix_the_build() + long_session(30, output_chars=300))
+    try:
+        rows = db.get_messages_as_conversation("s1", repair_alternation=True)
+        stored = {r["_row_id"]: r for r in db.get_messages_as_conversation("s1", include_row_ids=True)}
+        assert rows and not any("_row_id" in r for r in rows) and all(r.get("message_uid") for r in rows)
+        before = copy.deepcopy(rows)
+        body = eng._generate_summary(rows)
+        assert rows == before  # Hermes's rows are copied, never written to
+        log = projector.split_sections(body)[1][projector.LOG_HEADING]
+        assert re.search(r"(?m)^\[#\d+\]", log) and not re.search(r"(?m)^\[t\d+\]", log)
+        for turn in seen[-1]["turns"]:
+            assert stored[turn["_row_id"]]["message_uid"] == turn["message_uid"]
+            assert projector.content_text(stored[turn["_row_id"]]["content"]) == projector.content_text(turn["content"])
+
+        # Rows that have ids: the store is not read. A store that fails: the rows stay as they came.
+        reads = []
+
+        def broken(*args, **kwargs):
+            reads.append(kwargs)
+            raise RuntimeError("database is locked")
+
+        monkeypatch.setattr(type(db), "get_messages_as_conversation", broken)
+        if hasattr(eng, "_store_interface"):
+            monkeypatch.setattr(eng, "_store_interface", broken)
+        eng._generate_summary(fix_the_build())
+        assert reads == [] and eng._vcc_fallbacks == 0
+        eng._generate_summary(rows)
+        assert reads and seen[-1]["turns"] == rows and eng._vcc_fallbacks == 0
+    finally:
+        db.close()
+
+
+# ----------------------------------------------------------------------------- 0.6.0: config values
+
+@pytest.mark.parametrize("value,expected", [("false", False), ("no", False), ("off", False), ("0", False), (0, False),
+                                            (False, False), ("true", True), ("Yes", True), ("on", True), (1, True),
+                                            (True, True), (None, None), ("maybe", None), ([], None), (2, None)])
+def test_yes_or_no_options_read_words_as_words(value, expected):
+    """bool("false") is True: a quoted "false" switched an option on. None here stands for the default."""
+    import engine
+    import toggle
+
+    config = {"compression": {"abort_on_summary_failure": value},
+              "context": {"vcc": {"fallback_to_llm": value, "only_local_models": value}}}
+    options = engine._engine_options(config)
+    assert options["fallback_to_llm"] is (True if expected is None else expected)
+    assert options["only_local_models"] is bool(expected)
+    assert toggle.config_default(config) is not options["only_local_models"]
+    assert engine._compressor_kwargs(config)["abort_on_summary_failure"] is bool(expected)
+
+
+def test_junk_in_the_config_gives_the_defaults_themselves():
+    import engine
+
+    junk = {key: "abc" for key in engine._DEFAULTS}
+    assert engine._engine_options({"context": {"vcc": junk}}) == engine._engine_options({}) == engine._DEFAULTS
+    junk = dict.fromkeys(("threshold", "protect_first_n", "protect_last_n", "target_ratio", "abort_on_summary_failure",
+                          "model_thresholds", "threshold_tokens", "min_tail_user_messages", "proactive_prune_tokens",
+                          "proactive_prune_min_result_chars", "proactive_prune_min_reclaim_tokens"), "abc")
+    assert engine._compressor_kwargs({"compression": junk}) == engine._compressor_kwargs({})
+
+
+def test_codex_models_get_the_trigger_hermes_gives_them(cc):
+    """Hermes compacts gpt-5.4 and later on the Codex route at 85% of their 272K window, and tells the user so.
+    A plugin engine is not told, so vcc compacted at 75%."""
+    from types import SimpleNamespace
+
+    from agent import agent_init
+
+    codex = dict(model="gpt-5.5-codex", context_length=272_000, provider="openai-codex",
+                 base_url="https://chatgpt.com/backend-api/codex")
+
+    def stock_trigger(compression, runtime):
+        agent = SimpleNamespace(model=runtime["model"], provider=runtime["provider"], quiet_mode=True)
+        threshold, _ = agent_init._compression_threshold(agent, compression)
+        stock = cc.ContextCompressor(model="m", config_context_length=272_000, quiet_mode=True, threshold_percent=threshold,
+                                     model_thresholds=compression.get("model_thresholds", {}))
+        stock.update_model(**runtime)
+        return stock.threshold_tokens
+
+    for compression in ({"threshold": 0.75}, {"threshold": 0.9}, {"threshold": 0.75, "codex_gpt55_autoraise": "false"},
+                        {"threshold": 0.75, "model_thresholds": {"gpt-5.5": 0.8}}):
+        eng = make_engine(config={"compression": compression})
+        eng.update_model(**codex)
+        assert eng.threshold_tokens == stock_trigger(compression, codex), compression
+    eng = make_engine()
+    eng.update_model(**codex)
+    assert eng.threshold_tokens == int(272_000 * 0.85)
+    # The raise is for that model on that route: another one gets its own trigger, and coming back works.
+    for runtime in ({**codex, "provider": "openrouter", "base_url": "https://openrouter.ai/api/v1"},
+                    {**codex, "model": "gpt-4.1"}):
+        eng.update_model(**runtime)
+        assert eng.threshold_tokens == int(272_000 * 0.75)
+    eng.update_model(**codex)
+    assert eng.threshold_tokens == int(272_000 * 0.85)
+
+
+def test_a_hermes_without_the_codex_rule_keeps_the_configured_trigger(monkeypatch):
+    import agent.auxiliary_client as aux
+
+    monkeypatch.delattr(aux, "_compression_threshold_for_model")
+    eng = make_engine()
+    eng.update_model(model="gpt-5.5-codex", context_length=272_000, provider="openai-codex")
+    assert eng.threshold_tokens == int(272_000 * 0.75)
+
+
+# ----------------------------------------------------------------------------- 0.6.0: what /vcc says
+
+def test_vcc_status_says_what_the_last_summary_was(no_llm, switch, monkeypatch):
+    import toggle
+
+    monkeypatch.setattr(toggle, "_seen", {})
+    monkeypatch.setattr(toggle, "load_config", lambda: {"context": {"engine": "vcc"}})
+    assert toggle.handle("").endswith("Last vcc summary since Hermes started: none yet.")
+    eng = make_engine()
+    turns = fix_the_build()
+    eng._generate_summary(turns)
+    last = toggle.handle("").splitlines()[-1]
+    assert last == (f"Last vcc summary since Hermes started: {len(turns)} messages into "
+                    f"{len(eng._previous_summary):,} characters in {eng._vcc_last_ms} ms.")
+    monkeypatch.setattr(importlib.import_module("engine").projector, "project", lambda *a, **k: 1 / 0)
+    make_engine(config={"context": {"vcc": {"fallback_to_llm": False}}})._generate_summary(turns)
+    assert toggle.handle("").splitlines()[-1] == "Last vcc summary since Hermes started: failed (ZeroDivisionError)."
+
+
+def test_vcc_status_says_when_this_hermes_lacks_a_piece(switch, monkeypatch):
+    import engine
+    import toggle
+
+    monkeypatch.setattr(toggle, "_seen", {})
+    monkeypatch.setattr(toggle, "load_config", lambda: {"context": {"engine": "vcc"}})
+    monkeypatch.setattr(engine, "_missing_seams", lambda: ["_something_renamed"])
+    make_engine()
+    text = toggle.handle("")
+    assert text.startswith("vcc is NOT in use: this Hermes lacks _something_renamed,") and "always use vcc" not in text
+
+
+@pytest.mark.parametrize("name", ["vcc", "hermes-vcc-engine"])
+def test_the_command_and_the_engine_hermes_loads_share_what_was_seen(sandbox_home, tmp_path, name):
+    """Hermes loads the engine by its registered name or by the plugin's folder name, and the command through
+    its plugin manager. In a child process, so that the plugin is loaded the way a fresh Hermes loads it."""
+    import subprocess
+    import sys
+
+    from conftest import HERMES_DIR
+
+    (tmp_path / "plugins").mkdir()
+    (tmp_path / "plugins" / "hermes-vcc-engine").symlink_to(ROOT, target_is_directory=True)
+    (tmp_path / "config.yaml").write_text(
+        f"context:\n  engine: {name}\nplugins:\n  enabled: [hermes-vcc-engine]\n")
+    code = (f"import os, sys; sys.path.insert(0, {str(ROOT / 'tests')!r}); import conftest\n"
+            f"os.environ['HERMES_HOME'] = {str(tmp_path)!r}\n"
+            "from transcripts import fix_the_build\n"
+            "from hermes_cli.config import load_config_readonly\n"
+            "from hermes_cli.plugins import get_plugin_command_handler\n"
+            "from agent.agent_init import _select_context_engine\n"
+            "eng = _select_context_engine(load_config_readonly())\n"
+            "eng.update_model(model='m', context_length=98304)\n"
+            "assert eng._generate_summary(fix_the_build())\n"
+            "print(get_plugin_command_handler('vcc')(''))\n")
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", HERMES_AGENT_DIR=str(HERMES_DIR),
+               HERMES_SITE_PACKAGES=os.pathsep.join(p for p in sys.path if p.endswith("site-packages")))
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert "Local models always use vcc." in done.stdout and "NOT in use" not in done.stdout
+    assert f"Last vcc summary since Hermes started: {len(fix_the_build())} messages into" in done.stdout, done.stdout
+
+
+def test_the_command_is_registered_in_hermes_plugin_host(monkeypatch):
+    """With plugins.isolation: host Hermes runs the plugin in a process of its own. Asking there for the known
+    commands loads the plugin a second time, which made the first load think /vcc exists already."""
+    import importlib.util
+    import sys
+
+    import hermes_cli.plugins as plugins
+
+    spec = importlib.util.spec_from_file_location("vcc_plugin_under_test", ROOT / "__init__.py",
+                                                  submodule_search_locations=[str(ROOT)])
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(plugins, "get_plugin_commands", lambda: {"vcc": {}})
+
+    class Context:
+        def __init__(self):
+            self.commands = []
+
+        def register_command(self, name, handler, **kwargs):
+            self.commands.append(name)
+
+    here, host = Context(), Context()
+    module._register_command(here, print)
+    monkeypatch.setenv("HERMES_PLUGIN_HOST_PROCESS", "1")
+    module._register_command(host, print)
+    assert here.commands == [] and host.commands == ["vcc"]
+    # The idle hold tells Hermes's gate by its frame, which is in the other process.
+    assert make_engine()._vcc_idle_compaction_status() == "NOT held (the plugin runs in Hermes's plugin host)"
+    allowed = make_engine(config={"context": {"vcc": {"idle_compaction": True}}})
+    assert allowed._vcc_idle_compaction_status() == "on"
+
+
+# --- rows that hold more than the user's words, and the summary model's pause
+
+
+def test_the_request_behind_a_notice_is_the_task(no_llm):
+    """Hermes joins two user rows in a row. The task it names under the summary comes from the same row."""
+    import projector
+
+    notice = ("[IMPORTANT: Background process proc_4dae56ca81f6 exited (exit code 2).\nCommand: make lint\nOutput:\n3 lint errors]")
+    batch = ("[IMPORTANT: 2 background processes completed. Treat these results as one batch.]\n\n" + notice + "\n\n"
+             + notice.replace("proc_4dae56ca81f6", "proc_4dae56ca81f7").replace("make lint", "make docs"))
+    for row, task in ((notice + "\n\nStop. Deploy the docs instead.", "Stop. Deploy the docs instead."), (batch, "Get the build green.")):
+        eng = make_engine()
+        work = [m for m in long_session(12, output_chars=600) if m["role"] != "user"]
+        out = eng.compress(session([user("Get the build green."), assistant("On it."), user(row)], work, [user("And then?")]), force=True)
+        told = projector.split_sections(summary_of(eng, out))[1]
+        assert task in told[projector.TASK_HEADING] and "IMPORTANT" not in told[projector.TASK_HEADING]
+        assert "`make lint` \u2014 failed (exit 2)" in told[projector.COMMANDS_HEADING]
+    assert no_llm == []
+
+
+def test_the_request_hermes_joined_to_a_sub_agents_report_is_the_task(no_llm):
+    """The report has no end mark. Hermes notes in the row where it joined the two, and that note reaches vcc."""
+    import projector
+
+    report = ("[ASYNC DELEGATION COMPLETE \u2014 dlg_1]\nA background subagent you dispatched earlier has finished.\n\nOriginal goal: "
+              "Audit the parser\nRole: leaf\nStatus: completed   Duration: 3s\n--- RESULT ---\nNothing found.")
+    try:
+        from session_rules.turns import _merge_consecutive_users
+    except ImportError:  # before v0.23.3
+        rows = [{**user(report + "\n\nLeave it [for now]."), "_merged_turn_prefix": report}]
+    else:
+        rows, repairs = _merge_consecutive_users([user(report), user("Leave it [for now].")])
+        assert len(rows) == repairs == 1
+    eng = make_engine()
+    work = [m for m in long_session(12, output_chars=600) if m["role"] != "user"]
+    out = eng.compress(session([user("Get the build green."), assistant("On it."), *rows], work, [user("And then?")]), force=True)
+    told = projector.split_sections(summary_of(eng, out))[1]
+    assert "'Leave it [for now].'" in told[projector.TASK_HEADING] and "DELEGATION" not in told[projector.TASK_HEADING]
+    assert "\u2190 delegate_task ok: Audit the parser: Nothing found." in told[projector.LOG_HEADING]
+    assert no_llm == []
+
+
+@pytest.mark.parametrize("error, ends", [("429 from the summary model", True), ("session_split_failed: disk full", False)])
+def test_a_new_agent_does_not_wait_for_the_summary_model(error, ends):
+    """Hermes keeps the pause with the session. The check runs once: a later pause is the host's."""
+    import time
+
+    eng = make_engine()
+    eng.update_model("m", 100_000, base_url="http://localhost:1/v1")
+    eng._summary_failure_cooldown_until, eng._last_summary_error = time.monotonic() + 500, error
+    assert eng.should_compress_info(99_000)[0] is ends
+    eng._summary_failure_cooldown_until, eng._last_summary_error = time.monotonic() + 500, error
+    assert eng.should_compress_info(99_000)[0] is False
