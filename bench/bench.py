@@ -341,6 +341,8 @@ def _golden(args, hashes: dict[str, str]) -> int:
     path = Path(args.golden).expanduser()
     if args.write_golden:
         path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(mode=0o600)
+        path.chmod(0o600)  # it names sessions; also when an older version made the file
         path.write_text(json.dumps(hashes, indent=1, sort_keys=True))
         print(f"wrote {len(hashes)} output hashes to {path}")
         return 0

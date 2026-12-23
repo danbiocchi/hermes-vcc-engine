@@ -14,6 +14,8 @@ Known problems and planned work. Item numbers stay as they are, because the chan
 | 29 | Hermes caps a summary at 5% of the window, so `budget_ratio` above `0.05` has no effect | Hermes behaviour | low |
 | 30 | Reasons are found by English words only | gap | low |
 | 31 | With a small size limit, two runs of one command can be counted as one | gap | low |
+| 32 | Outcomes are compared as the text they are printed as | code | low |
+| 33 | Rows that Hermes joined without noting their lengths are split by rules | gap | low |
 
 ### 13. Hermes compacts an idle chat at half the configured threshold
 
@@ -41,7 +43,7 @@ Hermes keeps the first messages of a session out of the first summary, and they 
 
 ### 17. A typed `/compress` topic made of common words matches most of the log
 
-A line is kept for a topic when it contains one of the topic's first 12 words of four or more letters. `/compress the file tests` matches nearly everything and so prefers nothing. Whole-word matching or a list of common words would help; neither has been measured. Since 0.6.0 the lines a topic matches can no longer push out the requests, the open failures, the files and the commands.
+A line is kept for a topic when it contains one of the topic's first 12 words of four or more letters. `/compress the file tests` matches nearly everything and so prefers nothing. Whole-word matching or a list of common words would help; neither has been measured. Since 0.6.0 requests, open failures, files and commands each have a share of a full summary that the lines a topic matches cannot take. Beyond that share those lines still come before older files and commands.
 
 ### 29. Hermes caps a summary at 5% of the window
 
@@ -56,6 +58,18 @@ When an assistant text has to be cut, sentences with words such as "because", "i
 A process is started in the first messages of a session, which Hermes keeps out of the first summary. Its end is reported after them, by its id only. The same command also runs in the foreground there, with the same outcome, and the size limit drops the log line of that call. The second summary then takes the two runs for one, and can leave a failure in Blocked that the second run had fixed. It showed in 2 of 101 sessions built for it. The end's log line would have to say that its report named no command.
 
 A failure that was fixed can also stay open when its later success is among the older runs that a long history no longer shows (3 of 17,274 random sessions).
+
+With several background runs of one command at a time, the "fixed" line of a refused retry can be missing. And a refused retry is not back in Blocked when a compaction falls between it and the success of a run that was started before it: the summary has one Blocked entry per call, the failure, and the reason of the refusal is gone with the rows. Commands Run has both the refusal and the success.
+
+For tools other than the shell there is no Commands Run to look into. When such a call failed in the first messages of a session and its retry was skipped or refused before the first compaction, Blocked shows the retry.
+
+### 32. Outcomes are compared as the text they are printed as
+
+`vcc/projector.py` keeps a run's outcome as the words of Commands Run ("failed (exit 1)"), because a later compaction reads them back from the summary. A small type with one reader and one writer would be safer to change. It is a rewrite of the merge without a visible gain, so it waits for a change that needs it.
+
+### 33. Rows that Hermes joined without noting their lengths are split by rules
+
+Hermes joins user rows that follow each other. From v1.0.8 on it notes the length of each, in memory only, and each row is read by itself. Without that note the split has to go by the text, and a doubt is settled so that no output passes for a request: a request between two reports of background processes can count as output. A model switch between two requests stays in the text, as if the user had quoted it, and so does what a shell hook printed, inside the lines that say so. So does the rest of a personality whose own text has a "]" in front of a blank line.
 
 ## Closed
 

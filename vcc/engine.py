@@ -471,8 +471,10 @@ class VccEngine(ContextCompressor):
         flipped = last is not None and last != engaged
         stale = engaged and getattr(self, "_vcc_trigger_stale", False)
         self._vcc_trigger_engaged, self._vcc_trigger_stale = engaged, False
-        if engaged and (flipped or not getattr(self, "_vcc_cooldown_seen", False)):
-            self._vcc_cooldown_seen = True
+        seen = frozenset() if flipped else getattr(self, "_vcc_cooldown_seen", frozenset())
+        session = getattr(self, "_session_id", "") or ""
+        if engaged and session not in seen:  # once per session since vcc took over: one engine can serve several
+            self._vcc_cooldown_seen = seen | {session}
             self._vcc_end_model_cooldown()
         if not (flipped or stale):
             return
@@ -869,7 +871,7 @@ class VccEngine(ContextCompressor):
             # A row of Hermes's own about background work is no request, but one can stand behind it.
             task_turns = [row for row in map(projector.without_report, task_turns) if row]
             summary = self._ground_historical_task_snapshot(summary, task_turns)
-            summary = self._augment_summary_lean(summary, turns_to_summarize)
+            summary = self._augment_summary_lean(summary, _with_keys_redacted(redact, turns_to_summarize))
             self._validate_summary_user_provenance(summary, has_user_turn)
         except AuxiliaryExplicitCancellation:
             raise
@@ -913,6 +915,20 @@ def _carried_chars(previous: Optional[str]) -> int:
     preamble, sections = projector.split_sections(previous)
     return len(preamble) + sum(len(heading) + 1 + len(text) for heading, text in sections.items()
                                if heading not in projector._HERMES_LEAN_HEADINGS)
+
+
+def _with_keys_redacted(redact: Callable[[str], str], turns: list[Any]) -> list[Any]:
+    """``turns`` for the sections Hermes adds, without the key blocks in the user's messages. Hermes cuts each
+    message to 4,000 chars before it redacts it, and a key block without its last line is no secret to it."""
+    def without(part: Any) -> Any:
+        if isinstance(part, str):
+            return projector.redact_keys(part, redact) if projector.holds_key(part) else part
+        if isinstance(part, list):
+            return [without(p) for p in part]
+        return {**part, "text": without(part["text"])} if isinstance(part, Mapping) and isinstance(part.get("text"), str) else part
+
+    return [{**m, "content": without(m.get("content"))} if isinstance(m, Mapping) and m.get("role") == "user"
+            and projector.holds_key(projector.content_text(m.get("content"))) else m for m in turns]
 
 
 def _redact_lines(redact: Callable[[str], str], text: str) -> str:

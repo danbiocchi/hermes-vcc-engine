@@ -103,8 +103,9 @@ _MARKER_RE = re.compile(
 # Hermes finds the edges of a summary by these strings; quoted ones would cut the summary off there.
 _HANDOFF_RE = re.compile(r"-{2,} ?END OF CONTEXT SUMMARY|\[(?:END OF )?PRIOR CONTEXT|\[CONTEXT COMPACTION|\[CONTEXT SUMMARY\]")
 _MEDIA_RE = re.compile(r"MEDIA:\S+")  # Hermes's file-delivery directive: quoted, it could send the file again
-_KEY_BLOCK = "PRIVATE KEY-----"
-_KEY_SCAN_MAX = 200_000
+# What Hermes's redactor (agent/redact.py) knows a private key of several lines by: PEM, PGP, PuTTY, and PEM in base64.
+_KEY_MARKS = ("PRIVATE KEY-----", "PRIVATE KEY BLOCK-----", "Private-Lines:", "LS0tLS1CRUdJTi")
+_KEY_SCAN_MAX = 200_000  # chars at each end of a text in which a key block is looked for
 _HEADING_RE = re.compile(r"#{2,}")
 _THINK_BLOCK_RE = re.compile(r"<(think|thinking)\b[^<>]{0,200}>.*?(?:</\1\s*>|$)", re.IGNORECASE | re.DOTALL)
 
@@ -121,9 +122,8 @@ def clean(text: str, limit: int, redact: Optional[Callable[[str], str]] = None) 
     """
     if not text:
         return ""
-    if redact is not None and _KEY_BLOCK in text[:_KEY_SCAN_MAX]:
-        # A key block has to be seen from its first line to its last.
-        text = redact(text[:_KEY_SCAN_MAX]) + text[_KEY_SCAN_MAX:]
+    if redact is not None and holds_key(text):
+        text = redact_keys(text, redact)
     # Cut before the regex work so cost is bounded by ``limit``, not by the input size.
     window = limit * 2 + 64
     if len(text) > window * 2:
@@ -152,6 +152,18 @@ def clean(text: str, limit: int, redact: Optional[Callable[[str], str]] = None) 
     return elide(text, limit)
 
 
+def holds_key(text: str) -> bool:
+    return any(mark in text for mark in _KEY_MARKS)
+
+
+def redact_keys(text: str, redact: Callable[[str], str]) -> str:
+    """``text``, which holds a key block, redacted before it is cut: a block has to be seen from its first line
+    to its last. Of a very long text only the two ends are kept, far more of each than is ever quoted."""
+    if len(text) <= 2 * _KEY_SCAN_MAX:
+        return redact(text)
+    return redact(text[:_KEY_SCAN_MAX]) + _CUT + redact(text[-_KEY_SCAN_MAX:])
+
+
 def _one_word(text: str, limit: int) -> str:
     """A name or path as it may be printed. Every ordinary one comes back unchanged."""
     text = text.strip()
@@ -176,8 +188,8 @@ def excerpt_reasons(text: str, limit: int, redact: Optional[Callable[[str], str]
     plain = clean(text, limit, redact)
     if len(text) <= limit or limit < 200 or not _REASON_RE.search(text[:24_000] + text[-24_000:]):
         return plain
-    if redact is not None and _KEY_BLOCK in text[:_KEY_SCAN_MAX]:  # as in clean()
-        text = redact(text[:_KEY_SCAN_MAX]) + text[_KEY_SCAN_MAX:]
+    if redact is not None and holds_key(text):  # as in clean()
+        text = redact_keys(text, redact)
     window = text
     if len(text) > 25_000:  # whole sentences only: half a secret at the cut would not be recognised
         ends = [m.start() for m in _SENTENCE_RE.finditer(text[:12_000])]
@@ -315,6 +327,7 @@ _STARTED = "started in the background"
 _KILLED = "killed"
 _NOT_RUN = "not run"
 _REFUSED = "not run (refused)"
+_NEVER_RAN = (_NOT_RUN, _REFUSED)
 _UNFINISHED = "did not finish (effect unknown)"
 _MASKED = "likely failed (exit 0 of a pipe or fallback)"
 _NOT_KEPT = "outcome not kept"
@@ -346,6 +359,10 @@ _NEVER_RAN_RE = re.compile(
     r"|Tool '[^'\n]{0,200}' does not exist|Skipped: (?:an)?other tool call in this ")
 _CUT_SHORT_RE = re.compile(
     r"Error executing tool '|\[Tool execution (?:cancelled|interrupted) \u2014 |\[Orphan recovery: ")
+# What Hermes puts under the output of a command that it stopped itself (terminal_backends/environment.py), or
+# answers in its place (tools/terminal_tool.py). The exit code is then Hermes's, not the command's.
+_STOPPED_CODES = (124, 130)
+_STOPPED_RE = re.compile(r"\[Command (?:timed out after \d[\d.]*s|interrupted)\]\s*\Z|\ACommand timed out after \d[\d.]* seconds")
 # Hermes's hints on an exit code 0 while the output shows a failure: the code is that of the last pipe
 # segment or of an "|| echo" fallback, or a test runner that hides it (tools/terminal_hints.py).
 _MASKED_HINTS = ("exit_code 0 here is the status of ", "The test runner reported failed files despite ")
@@ -511,6 +528,29 @@ def _stringify(value: Any, depth: int = 0) -> str:
     return "" if value is None else str(value)
 
 
+def _shown(value: Any) -> str:
+    """``_stringify`` for what names a call. Where that leaves something out, four digits of a hash of the whole
+    follow (`` #3f2a``), so two calls that differ only in what is not shown stay two calls."""
+    return _stringify(value) + (_digits(value) if _is_cut(value) else "")
+
+
+def _digits(value: Any) -> str:
+    try:
+        whole = json.dumps(value, sort_keys=True, default=str)
+    except (TypeError, ValueError, RecursionError):  # keys of several types, or nested past any use
+        whole = _stringify(value)
+    return f" #{hashlib.sha256(whole.encode('utf-8', 'replace')).hexdigest()[:4]}"
+
+
+def _is_cut(value: Any, depth: int = 0) -> bool:
+    """Whether ``_stringify`` leaves something of ``value`` out."""
+    if isinstance(value, Mapping):
+        return depth <= 40 and (len(value) > 6 or any(_is_cut(v, depth + 1) for v in value.values()))
+    if isinstance(value, (list, tuple)):
+        return depth <= 40 and (len(value) > 8 or any(_is_cut(v, depth + 1) for v in value))
+    return False
+
+
 def _unbridge(name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """The tool a bridged call runs, with its arguments; any other call unchanged."""
     calls = args.get("calls", args if isinstance(args.get("name"), str) else None)
@@ -526,7 +566,7 @@ def _unbridge(name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         return name, args
     if len(calls) == 1:
         return calls[0]["name"], _parse_args(calls[0].get("arguments"))
-    return name, {"query": "; ".join(f"{c['name'].strip()} {_stringify(_parse_args(c.get('arguments')))}" for c in calls)}
+    return name, {"query": "; ".join(f"{c['name'].strip()} {_shown(_parse_args(c.get('arguments')))}" for c in calls)}
 
 
 def _target_of(name: str, args: Mapping[str, Any]) -> str:
@@ -535,30 +575,38 @@ def _target_of(name: str, args: Mapping[str, Any]) -> str:
     if name == "skill_view" and args.get("name") and path:
         return f"{_stringify(args['name'])} {_stringify(path)}"
     operations = args.get("operations")
+    if name == "skill_manage" and not operations and args.get("name"):
+        operations = [args]  # one operation, written without a list
     if name == "skill_manage" and isinstance(operations, list) and operations:
         return ", ".join(dict.fromkeys(
             " ".join(_stringify(o[k]) for k in ("action", "name", "file_path") if o.get(k))
-            for o in operations[:20] if isinstance(o, Mapping)))
+            for o in operations[:20] if isinstance(o, Mapping))) + (_digits(operations) if len(operations) > 20 else "")
     if name == "delegate_task" and args.get("goal"):
         return _stringify(args["goal"])
     if name == "delegate_task" and isinstance(args.get("tasks"), list):
-        return "; ".join(_stringify(t.get("goal") or t) if isinstance(t, Mapping) else _stringify(t) for t in args["tasks"][:8])
+        tasks = args["tasks"]
+        return "; ".join(_stringify(t.get("goal") or t) if isinstance(t, Mapping) else _stringify(t) for t in tasks[:8]) + (
+            _digits(tasks) if len(tasks) > 8 else "")
     action = args.get("action")
     action = action.strip() if isinstance(action, str) else ""
     if name.startswith("mcp_"):  # the names of its arguments mean nothing to us, so all of them are shown
-        return _stringify(args)
+        return _shown(args)
     for key in _TARGET_KEYS:
         value = args.get(key)
         if not value or key == "action":
             continue
-        target = _stringify(value)
+        target = _shown(value)
         if key == "pattern" and args.get("path"):
             target = f"{target} in {_stringify(args['path'])}"
+        if key == "pattern" and args.get("file_glob"):
+            target = f"{target} ({_stringify(args['file_glob'])})"
+        if action and args.get("job_id"):  # one prompt can be that of several jobs
+            target = f"{_stringify(args['job_id'])} {target}"
         return f"{action} {target}" if action and key not in ("command", "cmd") else target
     rest = {k: v for k, v in args.items() if k != "action" and v not in (None, "", [], {})}
     if action:
-        return f"{action} {_stringify(rest)}".strip()
-    return _stringify(next(iter(rest.values()))) if len(rest) == 1 else _stringify(rest)
+        return f"{action} {_shown(rest)}".strip()
+    return _shown(next(iter(rest.values()))) if len(rest) == 1 else _shown(rest)
 
 
 def _call_from(tc: Any) -> Optional[_Call]:
@@ -811,8 +859,10 @@ def _result_from(text: str, limits: Limits, kind: int = 0, name: str = "") -> _R
             stderr = stderr.strip() if isinstance(stderr, str) and stderr.strip() not in body else ""
             excerpt = clean(" ".join(x for x in (detail, stderr, body) if x), limits.error_chars, redact)
             status = f"ERROR exit {exit_code}" if isinstance(exit_code, int) else "ERROR"
+            stopped = kind == _SHELL and exit_code in _STOPPED_CODES and (
+                _STOPPED_RE.search(body[-200:]) or _STOPPED_RE.search(detail[:200]))
             result = _Result(False, status, excerpt, files, names,
-                             outcome=_REFUSED if refused else _MASKED if masked else "",
+                             outcome=_REFUSED if refused else _MASKED if masked else _UNFINISHED if stopped else "",
                              changed=frozenset(path for path, _ in _files_of({k: data.get(k) for k in _CHANGED_KEYS})))
         else:
             status = f"exit {exit_code}" if isinstance(exit_code, int) else "ok"
@@ -837,6 +887,8 @@ def _result_from(text: str, limits: Limits, kind: int = 0, name: str = "") -> _R
         return result
 
     # Plain text, or JSON too large to parse: look at a bounded sample.
+    if redact is not None and holds_key(text):
+        text = redact_keys(text, redact)
     start = text[:300].lstrip()
     cut_short = _CUT_SHORT_RE.match(start)
     never_ran = _NEVER_RAN_RE.match(start)
@@ -896,7 +948,8 @@ def _result_from(text: str, limits: Limits, kind: int = 0, name: str = "") -> _R
         return _Result(True, _NOT_KEPT, clean(text, limits.result_chars, redact), [], names, unknown=True, outcome=_NOT_KEPT)
     if failed:
         status = f"ERROR exit {exit_code}" if exit_code is not None else "ERROR"
-        return _Result(False, status, clean(sample, limits.error_chars, redact), [], names)
+        stopped = kind == _SHELL and exit_code in _STOPPED_CODES and _STOPPED_RE.search(text[-200:])
+        return _Result(False, status, clean(sample, limits.error_chars, redact), [], names, outcome=_UNFINISHED if stopped else "")
     status = f"exit {exit_code}" if exit_code is not None else "ok"
     return _Result(True, status, clean(text, limits.result_chars, redact), [], names, noted=benign,
                    one_line=stub is not None and exit_code == 0 and _ONE_LINE_RE.match(text) is not None)
@@ -910,7 +963,26 @@ _NOTICE_RE = re.compile(
     r"(?:(?!Command: )[^\n]*\n)?Command: ")
 # User-role rows that Hermes writes to report on background work. "[IMPORTANT: " alone does not say so: the
 # instructions of a cron job start with it too.
-_REPORT_PREFIXES = (_NOTICE_PREFIX, "[Background process ", "[ASYNC DELEGATION ", "[IMPORTANT: Watch patterns disabled ")
+_REPORT_PREFIXES = (_NOTICE_PREFIX, "[Background process ", "[ASYNC DELEGATION ")
+_CLOSED_PREFIXES = ("[IMPORTANT: ", "[Background process ")  # these end in "]"
+# Other rows that Hermes writes under the user's role: the model or the personality was changed (tui_gateway, and
+# the "[Note: " that the CLI and the messaging gateway put in front of the next request), what became of the watch
+# patterns, and a shell hook that woke the session (v1.0.8 on). Each has an end of its own, so nothing behind it is
+# taken for a part of it: most are one line, what a hook printed stands between two lines with the same random
+# number, and the text of a personality, which is free, is taken to end at the first "]" before a blank line.
+_LINE_NOTES = (
+    "[System: The active model for this chat has changed to ", "[System: The user has cleared the personality overlay. ",
+    "[Note: model was just switched from ", "[Note: the session model override was cleared; ",
+    "[Note: the one-turn model override has ended. ", "[IMPORTANT: Watch patterns disabled ", "[IMPORTANT: Watch-pattern ")
+_HOOK_WAKE = "[IMPORTANT: Shell hook wake. "
+_PERSONALITY = "[System: The user has changed the assistant's personality. "
+_NOTE_PREFIXES = (*_LINE_NOTES, _HOOK_WAKE, _PERSONALITY)
+_NOTE_RE = re.compile(
+    rf"(?:(?:{'|'.join(map(re.escape, _LINE_NOTES))})[^\n]{{0,2000}}?\.\](?=\s*(?:\n|\Z|\[image\]))"
+    rf"|{re.escape(_HOOK_WAKE)}Output (\S{{1,12}})\. .*?\n\[IMPORTANT: End of shell hook output \1\.\](?=\s*(?:\n|\Z))"
+    rf"|{re.escape(_PERSONALITY)}.*?\](?=\s*\Z|[^\S\n]*\n[^\S\n]*\n))"
+    r"(?:\n\n\[INTERNAL NOTIFICATION \u2014 [^\n\]]{0,400}\])?", re.DOTALL)
+_NOTE_START_RE = re.compile(rf"\n\n(?={'|'.join(map(re.escape, _NOTE_PREFIXES))})")
 # Several reports in one row: under a header that counts them, or one after the other
 # (agent/completion_notices/rendering.py, gateway/run_notifications.py).
 _BATCH_RE = re.compile(r"\[IMPORTANT: (\d{1,4}) background (?:processes|subagent delegations) completed\b[^\n\]]*(\])?\s*")
@@ -920,7 +992,11 @@ _NEXT_REPORT_RE = re.compile(r"(?<=\])\n\n(?=" + "|".join(map(re.escape, _REPORT
 _FOOTER_RE = re.compile(r"\n\n\[INTERNAL NOTIFICATION \u2014 [^\n\]]{0,400}\]\s*\Z")
 _DELEGATION_LINE = r"\[ASYNC DELEGATION (?:BATCH |TASK )?(?:COMPLETE|FAILED) \u2014 [^\n\]]{1,120}\]\n"
 _BEHIND_DELEGATION_RE = re.compile(rf"\n\n(?={_NOTICE_RE.pattern}|{_DELEGATION_LINE})")
-_REPORT_LINE_RE = re.compile(rf"\n(?={_NOTICE_RE.pattern}|{_DELEGATION_LINE}|{_BATCH_RE.pattern})")
+_REPORT_LINE_RE = re.compile(
+    rf"\n(?={_NOTICE_RE.pattern}|{_DELEGATION_LINE}|{_BATCH_RE.pattern})")
+# How Hermes opens the copy of an unfinished request that it puts behind a summary.
+_REPLAY_PREFIX = "[STILL IN PROGRESS"
+_REPLAY_RE = re.compile(rf"\s*(?:{re.escape(_REPLAY_PREFIX)}[^\]]*\]\s*)+")
 # Lines in brackets that an app puts in front of a row, such as the folder the chat works in.
 _FRAMES_RE = re.compile(r"(?:\[[^\n\]]{0,500}\]\s*)+")
 # The gateway's own list for one session: no commands, only ids.
@@ -948,27 +1024,83 @@ def split_report(text: str) -> tuple[str, str]:
         if found is None:
             return text, ""
         before, text = "" if framed else text[:found.start()].rstrip(), text[found.end():]
-    if text.endswith("]") or not _NEXT_REPORT_RE.split(text)[-1].startswith(("[IMPORTANT: ", "[Background process ")):
+    if text.endswith("]") or not _NEXT_REPORT_RE.split(text)[-1].startswith(_CLOSED_PREFIXES):
         return before, text
     report, sep, after = text.rpartition("]\n\n")
     return ("\n\n".join(x for x in (before, after) if x), report + "]") if sep else (before, text)
 
 
+def _edge_notes(text: str) -> tuple[list[str], str, list[str]]:
+    """The notes of Hermes's in front of ``text``, what is left, and those behind it. One between two paragraphs
+    of the user's is what the user quotes."""
+    before: list[str] = []
+    while text.startswith("[") and (note := _NOTE_RE.match(text)):
+        before.append(note.group())
+        text = text[note.end():].lstrip()
+    # From left to right, because what a hook printed can hold the text of a note.
+    found: list[tuple[int, int]] = []
+    end = misses = 0
+    for start in _NOTE_START_RE.finditer(text):
+        if start.start() < end:
+            continue
+        note = _NOTE_RE.match(text, start.end())
+        if note:
+            end = note.end()
+            found.append((start.start(), end))
+        elif (misses := misses + 1) == 50:  # one that never ends costs a look at all the rest
+            break
+    after: list[str] = []
+    end = len(text)
+    while found and found[-1][1] == end:
+        start = found.pop()[0]
+        if text[:start].rstrip()[-1:] != "]" and _open_report(text[:start]):
+            break  # the output of a background process quotes the note, and its "]" is that of the notice
+        after.insert(0, text[start + 2:end])
+        end = len(text[:start].rstrip())
+    return before, text[:end], after
+
+
+def _open_report(text: str) -> bool:
+    report = split_report(text)[1]
+    return bool(report) and _NEXT_REPORT_RE.split(report)[-1].startswith(_CLOSED_PREFIXES)
+
+
+def _split_text(text: str, joined: bool = False) -> tuple[str, list[str]]:
+    """(what the user wrote, the reports and notes of Hermes's) in a text. ``joined``: it is one of the rows that
+    Hermes joined, so a report behind the user's words is not one they quote."""
+    copy = _REPLAY_RE.match(text)
+    if copy:
+        words, reports = _split_text(text[copy.end():], joined)
+        if words:  # a note was told with the original; a report can have been joined behind the copy
+            return f"{copy.group().strip().partition(']')[0]}]\n{words}", [r for r in reports if not r.startswith(_NOTE_PREFIXES)]
+        return (words, reports) if reports else (text.strip(), [])
+    before, text, after = _edge_notes(text.strip())
+    if text.startswith(_HOOK_WAKE):  # without its last line: what the hook printed is not told from what follows
+        return "", [*before, text, *after]
+    words, report = split_report(text)
+    if words and not joined and report.startswith("[ASYNC DELEGATION ") and not text.startswith("["):
+        words, report = text, ""  # no row of Hermes's was joined here: the user quotes it, and may go on behind it
+    if report:
+        _, report, behind = _edge_notes(report)
+        first, words, last = _edge_notes(words)
+        before, after = [*before, *first, *last], [*behind, *after]
+    return words, [*before, *([report] if report else []), *after]
+
+
 def _split_row(row: Mapping[str, Any]) -> tuple[str, list[str]]:
-    """``split_report`` for a user row. Where Hermes joined rows, it noted the length of each (v1.0.8 on), or
+    """``_split_text`` for a user row. Where Hermes joined rows, it noted the length of each (v1.0.8 on), or
     what stood before the last one."""
     text, first = content_text(row.get("content")), row.get("_merged_turn_prefix")
-    joined = _joined_rows(text, row.get("_merged_turn_spans"))
-    if not joined and isinstance(first, str) and first.strip() and text.startswith(first + "\n\n"):
-        joined = [first, text[len(first):]]
-    halves = [split_report(part) for part in joined]
-    reports = [report for _, report in halves if report]
-    if reports:
-        return "\n\n".join(words for words, _ in halves if words), reports
-    words, report = split_report(text)
-    if words and report.startswith("[ASYNC DELEGATION ") and not text.lstrip().startswith("["):
-        return text, []  # no row of Hermes's was joined here: the user quotes it, and may go on behind it
-    return words, [report] if report else []
+    halves = [("", [part]) if part.startswith(_PERSONALITY) and part.endswith("]") else _split_text(part, True)
+              for part in map(str.strip, _joined_rows(text, row.get("_merged_turn_spans")))]
+    if not halves and isinstance(first, str) and first.strip() and text.startswith(first + "\n\n"):
+        halves = [_split_text(part, True) for part in (first, text[len(first):])]
+    if not any(reports for _, reports in halves):
+        halves = [_split_text(text)]
+    if row.get("display_kind") == "personality_switch":  # with no row of the user's in it: Hermes drops the mark then
+        only = text.startswith(_PERSONALITY) and _REPORT_LINE_RE.search(text) is None
+        return "", [text] if only else [part for words, reports in halves for part in (*reports, words) if part]
+    return "\n\n".join(words for words, _ in halves if words), [report for _, reports in halves for report in reports]
 
 
 def _joined_rows(text: str, spans: Any) -> list[str]:
@@ -989,7 +1121,7 @@ def without_report(row: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
     if row.get("role") != "user":
         return row
     words, reports = _split_row(row)
-    if not reports:
+    if not reports and words == content_text(row.get("content")).strip():
         return row
     kept = {k: v for k, v in row.items() if k not in ("display_kind", "_merged_turn_prefix", "_merged_turn_spans")}
     return kept | {"content": words} if words else None
@@ -1000,6 +1132,8 @@ def _reports(text: str, limits: Limits) -> tuple[list[tuple[str, Optional[str], 
 
     A report quotes output, which can imitate another report. The header's count tells: when it is the number
     of reports found, none was quoted, and with any other number one was. None: several and no header."""
+    if text.startswith(_NOTE_PREFIXES):  # a hook can print what looks like a report
+        return [(text, None, None)], True
     text = _FOOTER_RE.sub("", text)
     head = _BATCH_RE.match(text)
     if head and not head.group(2):
@@ -1010,7 +1144,7 @@ def _reports(text: str, limits: Limits) -> tuple[list[tuple[str, Optional[str], 
             body = text[m.end():end]
             last = _LIST_END_RE.search(body)
             out.append((m.group(), m.group(1), None if m.group(2) == "None" else
-                        _ended(m.group(2), m.group(3) == _KILLED, "", body[:last.start()] if last else body, limits)))
+                        _exit_result(m.group(2), m.group(3) == _KILLED, "", body[:last.start()] if last else body, limits)))
         return out or [(text, None, None)], len(listed) == min(int(head.group(1)), 10)
     parts: list[str] = []
     for part in _NEXT_REPORT_RE.split(text[head.end():] if head else text):
@@ -1020,7 +1154,7 @@ def _reports(text: str, limits: Limits) -> tuple[list[tuple[str, Optional[str], 
             len(parts) == int(head.group(1)) if head else len(parts) == 1 or None)
 
 
-def _ended(code: str, killed: bool, command: str, output: str, limits: Limits) -> "_Result":
+def _exit_result(code: str, killed: bool, command: str, output: str, limits: Limits) -> "_Result":
     ok = killed or int(code) == 0
     return _Result(ok, f"exit {code}" if ok else f"ERROR exit {code}",
                    clean(output, limits.result_chars if ok else limits.error_chars, limits.redact), [], _error_names(_scan(output)),
@@ -1035,7 +1169,7 @@ def _notice_from(text: str, limits: Limits) -> Optional[tuple[str, _Result]]:
     if match is None or not sep or not output.endswith("]"):
         return None
     sid, how, code = match.groups()
-    return sid, _ended(code, how.startswith("terminated by"), command, output[:-1], limits)
+    return sid, _exit_result(code, how.startswith("terminated by"), command, output[:-1], limits)
 
 
 def _answers(text: str, asked: Mapping[str, Any], redact: Optional[Callable[[str], str]]) -> str:
@@ -1102,6 +1236,8 @@ class _Ended:
 class _Projection:
     task: str = ""
     goal: str = ""
+    asked: bool = False  # these turns hold a request
+    later: bool = False  # a request came after the goal
     lines: list[_Line] = field(default_factory=list)
     files: dict[str, list[str]] = field(default_factory=dict)  # path -> verbs, insertion ordered
     commands: list[str] = field(default_factory=list)
@@ -1124,7 +1260,25 @@ class _Projection:
     # was started before them), and the Blocked entries that only say that a call never started.
     blocked_run: dict[str, int] = field(default_factory=dict)
     not_run: set[str] = field(default_factory=set)
-    unstarted: dict[str, str] = field(default_factory=dict)  # Blocked entries of such calls while an older failure stands
+    # Blocked key of a long call as summaries up to 0.5.0 print it -> the key now, "" when two calls share the old one
+    renamed: dict[str, str] = field(default_factory=dict)
+    # Blocked entries of such calls while an older failure stands, and the place of the call among its command's runs
+    unstarted: dict[str, tuple[str, int]] = field(default_factory=dict)
+
+    def rename(self, old: str, key: str) -> None:
+        self.renamed[old] = key if self.renamed.get(old, key) == key else ""
+
+    def set_aside(self, key: str) -> None:
+        """When the call of this entry never ran, the failure of an older run can take its place in Blocked."""
+        if key in self.not_run and key in self.blocked:
+            self.unstarted[key] = (self.blocked.pop(key), self.blocked_run.pop(key, -1))
+        self.not_run.discard(key)
+
+    def bring_back(self, key: str, slot: int = -1) -> None:
+        """That failure is fixed, by a run from place ``slot``: a call made after it is still to be done."""
+        if key in self.unstarted and key not in self.blocked and self.unstarted[key][1] >= slot:
+            self.blocked[key], self.blocked_run[key] = self.unstarted.pop(key)
+            self.not_run.add(key)
     replaced: dict[str, str] = field(default_factory=dict)  # the previous summary's entries for calls that failed again
     mended: dict[str, str] = field(default_factory=dict)  # and those for calls that succeeded in these turns
     full_paths: dict[str, str] = field(default_factory=dict)  # relative path of a call -> the full one its result names
@@ -1198,7 +1352,7 @@ def _outcome(result: _Result) -> str:
 
 
 def _is_failure(run: str) -> bool:
-    return run.startswith("failed") or run in (_REFUSED, _UNFINISHED, _MASKED)
+    return run.startswith("failed") or run in (_UNFINISHED, _MASKED)  # one that never ran says nothing of the command
 
 
 _NO_RESULT = "no result recorded"
@@ -1385,6 +1539,7 @@ def _background_exit(proj: _Projection, sessions: dict[str, _Background], given:
                 proj.resolved.setdefault(key, ref)
                 if key in proj.blocked and not newer:
                     proj.fixes.append(f"{proj.blocked.pop(key)} → fixed at {ref}")
+                    proj.bring_back(key, process.slot)
             return True
         if _worked(later):  # a run that was started after this one has succeeded: nothing is left to fix
             return True
@@ -1392,6 +1547,9 @@ def _background_exit(proj: _Projection, sessions: dict[str, _Background], given:
     for end in proj.ended:  # a later report of the same end that quotes the output
         if end.sid == process.sid and not end.ok:
             end.entry = entry
+    if newer and key in proj.not_run and not process.entry:  # that one never ran
+        proj.set_aside(key)
+        newer = False
     if process.command and not newer and process.entry in ("", proj.blocked.get(key)):  # a repeat replaces its own only
         proj.blocked.pop(key, None)
         proj.blocked[key] = entry
@@ -1471,6 +1629,7 @@ def _settle(proj: _Projection) -> None:
         key = f"{tool}:{command}"
         if not end.command and not end.ok:
             end.entry = end.entry.replace(f"`{end.sid}`", f"`{command}`", 1)
+            proj.set_aside(key)
             if proj.blocked_run.get(key, -1) < 0 and at >= seats.get(key, -1):  # no newer run's entry is there
                 held = proj.blocked.pop(key, None)
                 if held and key not in proj.blocked_run:
@@ -1496,12 +1655,11 @@ def _settle(proj: _Projection) -> None:
                 held = proj.blocked if k not in proj.blocked_run or proj.blocked.get(k) in placed else proj.replaced
                 if at < 0 or any(map(_is_failure, after)):
                     continue
-                if _NOT_RUN in after and _worked([*(run for run, _ in groups[:at]), *after]) is not False:
+                if any(run in _NEVER_RAN for run in after) and _worked([*(run for run, _ in groups[:at]), *after]) is not False:
                     continue  # the entry is about that call, which was made after this run
                 if k in held:
                     proj.fixes.append(f"{held.pop(k)} → fixed at {end.ref}")
-                    if k in proj.unstarted:  # made after this run was started, and still to be done
-                        proj.blocked.setdefault(k, proj.unstarted.pop(k))
+                    proj.bring_back(k)
                 elif k in proj.mended and _number(end.ref) < _number(proj.resolved[k]):  # this success was the first
                     old = f"{proj.mended[k]} → fixed at "
                     proj.fixes = [old + end.ref if fix == old + proj.resolved[k] else fix for fix in proj.fixes]
@@ -1514,6 +1672,7 @@ def _settle(proj: _Projection) -> None:
                     del proj.blocked[k]
                     if not said_before:
                         proj.fixes.append(f"{end.entry} {_FIXED_LATER}")
+                    proj.bring_back(k)
                 else:
                     placed.add(end.entry)
             elif at >= 0 and any(run.startswith("succeeded") for run in after):  # a run made after it had worked by then
@@ -1560,11 +1719,13 @@ def _printed(target: str, limits: Limits) -> str:
 
 
 # A session that opens with a greeting has its request after it.
+_SMALL_TALK = (r"(?:how(?: are|['\u2019]re) (?:you|things)(?: doing)?(?: today)?|how(?:['\u2019]s| is) it going"
+               r"|what(?:['\u2019]s| is) up|(?:are )?you there)")
 _GREETING_RE = re.compile(
-    r"(?:hi+|hello|hey+|yo|howdy|hola|hallo|salut|bonjour|ciao|good (?:morning|afternoon|evening)|ping|test(?:ing)?)"
-    r"(?:[ ,]+(?:there|hermes|again|all|you))?[\s!.,?:)]*", re.IGNORECASE)
-# How Hermes opens the copy of an unfinished request that it puts behind a summary.
-_REPLAY_PREFIX = "[STILL IN PROGRESS"
+    r"\W*(?:(?:hi+|hello|hey+|yo|howdy|hola|hallo|salut|bonjour|ciao|good (?:morning|afternoon|evening)|thanks|thank you)"
+    rf"(?:[ ,]+(?:there|hermes|again|all|you|so much|a lot))?(?:\W+{_SMALL_TALK})?|{_SMALL_TALK})\W*"
+    # "./test", "/ping" and "test()" are a file, a command and code
+    r"|[^\w!-/:-@\[-`{-~]*(?:ping|test(?:ing)?)[^\w\"-(*+/;->@\[-`{-~-]*", re.IGNORECASE)
 
 
 def _own_words(raw: str, user_text: Optional[Callable[[str], str]]) -> tuple[str, bool]:
@@ -1624,6 +1785,8 @@ def _project_turns(
                 raw = words
             elif not is_real_user(msg):
                 continue
+            else:
+                raw = words or raw  # a copy of a request can have lost the note in front of it
             raw, copy = _own_words(raw, user_text)
             text = clean(raw, limits.user_chars, redact)
             if not text:
@@ -1631,7 +1794,9 @@ def _project_turns(
             if copy:
                 copied = copied or raw
             else:
-                if not first_user or _GREETING_RE.fullmatch(first_user.strip()):
+                proj.asked = True
+                proj.later = bool(first_user) and not _GREETING_RE.fullmatch(first_user.strip())
+                if not proj.later:
                     first_user = raw
             last_user = raw
             add_line(_Line(f"{ref} user: {text}", "user", True, again=copy))
@@ -1699,6 +1864,8 @@ def _project_turns(
             # One key for Blocked, Errors & Fixes and inherited Blocked entries: the tool and the
             # target as printed, so a Blocked line parses back to the same key (_blocked_key).
             key = f"{name}:{call_target}" if call else f"{name}:{ref}"
+            if call is not None and len(call.target) > limits.call_chars:
+                proj.rename(f"{name}:{clean(call.target, limits.call_chars, redact)}", key)
             given, said = "", result.excerpt
             if result.final:
                 value = call.args.get("session_id") if call is not None else None
@@ -1711,25 +1878,29 @@ def _project_turns(
                                  or result.final == _KILLED):
                 continue
             if not result.ok:
-                never_ran = result.outcome == _NOT_RUN
-                if never_ran and key in blocked and key not in proj.not_run:
-                    continue  # what is wrong is what the call that ran said
+                never_ran = result.outcome in _NEVER_RAN
                 where = f"{call_ref} {name} `{call_target}`" if call else f"{ref} {name}"
+                entry = f"{where} — {result.status}: {clean(result.excerpt, 240)}"
+                slot = len(proj.outcomes[call_target]) - 1 if kind == _SHELL and call_target else -1
+                if never_ran and key in blocked and key not in proj.not_run:
+                    proj.unstarted[key] = (entry, slot)  # what is wrong is what the call that ran said
+                    continue
                 # Blocked is in the order of each call's latest failure, the one its entry cites: a repeat
                 # goes to the end, so the fit and the carry cap, which go by order, take it last.
                 blocked.pop(key, None)
-                blocked[key] = f"{where} — {result.status}: {clean(result.excerpt, 240)}"
+                blocked[key] = entry
                 (proj.not_run.add if never_ran else proj.not_run.discard)(key)
-                if kind == _SHELL and call_target:
-                    proj.blocked_run[key] = len(proj.outcomes[call_target]) - 1
+                proj.unstarted.pop(key, None)
+                if slot >= 0:
+                    proj.blocked_run[key] = slot
             elif not result.session and not result.unknown:
                 # A command now in the background has no outcome yet, and a stub may not say one.
                 if call is not None:
                     proj.resolved.setdefault(key, ref)
-                    if len(call.target) > limits.call_chars:  # as summaries up to 0.5.0 print it
-                        proj.resolved.setdefault(f"{name}:{clean(call.target, limits.call_chars, redact)}", ref)
                 if key in blocked:
                     proj.fixes.append(f"{blocked.pop(key)} → fixed at {ref}")
+                proj.not_run.discard(key)
+                proj.unstarted.pop(key, None)
 
     for entry in pending.values():  # calls whose result is not in this region
         _commit_paths(files, entry, None)
@@ -1933,8 +2104,13 @@ def _merge_previous(previous: str, proj: _Projection, limits: Limits, budget: in
                     proj.omitted += int(note.group(1))
         proj.lines[:0] = (lead.lines + old_lines) if lead else old_lines
         # The first request of the session is from before the previous summary, or the one it names.
-        proj.goal = next((g for g in (lead.goal if lead else "", old_goal, proj.goal)
-                          if g and not _GREETING_RE.fullmatch(g)), old_goal or proj.goal)
+        first = lead.goal if lead else ""
+        proj.goal, own = next((g for g in ((first, False), (old_goal, False), (proj.goal, True))
+                               if g[0] and not _GREETING_RE.fullmatch(g[0])), (old_goal or proj.goal, not old_goal))
+        # A summary whose goal is the request of ``lead`` counts no other one, unless it says so.
+        told_later = sections.get(GOAL_HEADING, "").endswith(GOAL_NOTE) and not _GREETING_RE.fullmatch(old_goal)
+        proj.later = (proj.later if own else proj.asked) or told_later or (
+            lead is not None and (lead.later or bool(old_goal and first and old_goal != first and not _GREETING_RE.fullmatch(first))))
         old_task = sections.get(TASK_HEADING, "").strip()
         if proj.task == NO_USER_TASK:
             # With no request in these turns, the latest one is the previous summary's: every turn of
@@ -2014,11 +2190,14 @@ def _merge_previous(previous: str, proj: _Projection, limits: Limits, budget: in
         old_blocked: dict[str, str] = {}
         fixed_now: list[str] = []
         entries: list[tuple[str, str]] = []
+        for old, key in (lead.renamed if lead else {}).items():
+            proj.rename(old, key)
         spare: dict[str, str] = {}
         for i, bullet in enumerate(old_bullets):
             sid = next((sid for sid, (_, _, bullets) in ended.items() if bullet in bullets), None)
             if not sid or not lead:
-                entries.append((_blocked_key(bullet) or f"prev:{i}", bullet))
+                key = _blocked_key(bullet) or f"prev:{i}"
+                entries.append((proj.renamed.get(key) or key, bullet))
                 continue
             process = lead.started[sid]
             if process.done:
@@ -2036,6 +2215,10 @@ def _merge_previous(previous: str, proj: _Projection, limits: Limits, budget: in
         entries += [(key, bullet) for key, bullet in spare.items() if key not in lead_blocked and key not in dict(entries)]
         for key, bullet in entries:
             if key in lead_blocked:  # the same call failed again later: the later entry stands
+                cut, groups = told.get(key.partition(":")[2], (True, []))
+                runs = [run for run, _ in groups]
+                if not cut and key not in lead.not_run and _worked(runs) is None and any(run in _NEVER_RAN for run in runs):
+                    continue  # it never started: what is wrong is what the call before it said
                 superseded[key] = lead_blocked.pop(key)
             fixed_at = proj.resolved.get(key)
             if fixed_at:
@@ -2092,9 +2275,12 @@ def _merge_previous(previous: str, proj: _Projection, limits: Limits, budget: in
         proj.blocked_capped = max(0, len(stale) - limits.max_blocked)
         for key in stale[:proj.blocked_capped]:
             del old_blocked[key]
-        for key in proj.not_run & old_blocked.keys():  # a call that never started does not replace a failure
-            proj.unstarted[key] = proj.blocked.pop(key)
-            proj.blocked_run.pop(key, None)
+        for key in proj.not_run & (old_blocked.keys() | lead_blocked.keys()):  # it does not replace a failure
+            cut, groups = older.get(key.partition(":")[2], (False, []))
+            worked = _worked(run for run, _ in groups)
+            if worked or (worked is None and groups and not cut):
+                continue  # nor did the one before it start: the reason of the later one stands
+            proj.set_aside(key)
         proj.replaced = {key: entry for key, entry in (old_blocked | lead_blocked).items() if key in proj.blocked}
         # A failure these turns repeat replaces the inherited entry and takes its place among these turns'
         # failures, at the end: it is the newest, and the fit and the cap above go by order.
@@ -2262,7 +2448,7 @@ def _front(proj: _Projection, limits: Limits, cut: Optional[Mapping[str, int]] =
     parts = [[TASK_HEADING, proj.task or NO_USER_TASK]]
     if proj.goal:
         # Said only when a later request exists: a session often moves on from its first one.
-        later = proj.task not in (NO_USER_TASK, "") and proj.task[:_SHORT_REPLY] != proj.goal[:_SHORT_REPLY]
+        later = proj.later or (proj.task not in (NO_USER_TASK, "") and proj.task[:_SHORT_REPLY] != proj.goal[:_SHORT_REPLY])
         parts.append([GOAL_HEADING, proj.goal, *([GOAL_NOTE] if later else [])])
     for heading, entries in _entries(proj, limits).items():
         if entries or (proj.files_omitted if heading == FILES_HEADING else proj.left_out.get(heading)) \
@@ -2597,6 +2783,8 @@ def project(
         goals = [proj.goal]
     else:  # the requests above these turns are older than any of them
         goals = [*(clean(w, limits.goal_chars, limits.redact) for w in said), proj.goal]
+        named = [i for i, g in enumerate(goals[:-1]) if g and not _GREETING_RE.fullmatch(g)]
+        proj.later = proj.later or bool(named) and (proj.asked or len(named) > 1)
     goals = [g for g in goals if g] or [clean(w, limits.goal_chars, limits.redact) for w in said]
     proj.goal = next((g for g in goals if not _GREETING_RE.fullmatch(g)), goals[0] if goals else "")
     if said and proj.task == NO_USER_TASK:

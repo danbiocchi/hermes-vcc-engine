@@ -92,8 +92,8 @@ The lead over stock Hermes is +14.8 points (95% CI +10.7 to +19.1, p < 0.001). I
 | Wait before the model can start replying, median | 539 s | **70 s** |
 | Model calls per compaction | 1 long generation | **0** |
 | Same input gives the same summary | No | **Yes** |
-| Statements of a summary that contradict the stored messages, 21 real sessions (0.6.0) | not applicable | **0 of 2,589** |
-| `[#N]` links that open the right message, 41 stored summaries (0.6.0) | not applicable | **856 / 856** |
+| Statements of a summary that contradict the stored messages, 21 real sessions (0.6.1) | not applicable | **0 of 2,589** |
+| `[#N]` links that open the right message, 41 stored summaries (0.6.1) | not applicable | **856 / 856** |
 
 What these numbers don't show:
 
@@ -131,6 +131,7 @@ Ranges, how the budget is computed, what counts as a local model, the prune sett
 
 - The runtime code makes no network calls and starts no subprocesses. It uses the Python standard library only, with no telemetry.
 - It reads Hermes's config and writes one file: a single boolean in `<HERMES_HOME>/vcc_state.json`, when you use `/vcc`.
+- Through Hermes's own methods it asks the session store for message ids, and ends the pause that a failed summary call of Hermes's left stored for the session. That is a field of the session's row in `state.db`, and the only thing there it changes.
 - It never modifies or deletes session messages.
 - Tool output is treated as data. Control characters and chat-template markers are stripped, and quoted text can't open a new section. Fuzz tests cover this.
 - Hermes's redactor sees every quoted text before it is cut, and the finished summary again.
@@ -157,7 +158,7 @@ The full list, including the private Hermes internals the engine relies on, is i
 ```bash
 git clone https://github.com/danbiocchi/hermes-vcc-engine && cd hermes-vcc-engine
 uv venv --python 3.14 && uv pip install pytest
-.venv/bin/python -m pytest tests -q          # 795 tests; CI runs Python 3.11 to 3.14
+.venv/bin/python -m pytest tests -q          # 979 tests; CI runs Python 3.11 to 3.14
 
 PY=$(ls -d ~/.hermes/tools/python-*/bin/python3 | head -1)
 $PY -I bench/proofs.py --synthetic           # the log and the lists against the stored rows, with planted errors; CPU only

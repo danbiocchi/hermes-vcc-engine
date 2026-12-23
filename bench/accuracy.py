@@ -306,6 +306,8 @@ def run(args) -> int:
                           for c in conditions},
               "per_region": per_region}
     print(json.dumps(report["overall"], indent=1))
+    Path(args.out).touch(mode=0o600)
+    Path(args.out).chmod(0o600)
     Path(args.out).write_text(json.dumps(report, indent=1))
     print("wrote", args.out)
     return 0

@@ -6,6 +6,7 @@ import inspect
 import json
 import os
 import re
+import time
 
 import pytest
 
@@ -3108,6 +3109,146 @@ def test_vcc_on_ends_the_cooldown_of_the_summary_model(switch):
     eng._record_compression_failure_cooldown(600, "host timeout")
     assert eng.get_active_compression_failure_cooldown()["error"] == "host timeout"
     assert eng.should_compress(90_000) is False
+
+
+class PauseStore:
+    """The part of Hermes's session store that keeps the pause after a failed summary."""
+
+    def __init__(self, **paused):
+        self.paused = paused
+
+    def get_compression_failure_cooldown(self, session):
+        left = self.paused.get(session)
+        return left and {"cooldown_until": time.time() + left, "remaining_seconds": left, "error": "503 from the summary model"}
+
+    def clear_compression_failure_cooldown(self, session):
+        self.paused.pop(session, None)
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return lambda *args, **kwargs: None
+
+
+def test_a_stored_cooldown_of_the_next_session_is_ended_too():
+    """One engine can serve several sessions. The pause that a session has stored was ended for the first only."""
+    store, eng = PauseStore(b=600, c=600), make_engine()
+    for session_id in ("a", "b", "c"):
+        eng.bind_session_state(store, session_id)
+        assert eng.should_compress(90_000) is True, session_id
+    assert store.paused == {}
+    # One recorded while vcc writes the summaries is Hermes's to end, also after a visit to another session.
+    eng._record_compression_failure_cooldown(600, "host timeout")
+    store.paused["c"] = 600
+    eng.bind_session_state(store, "a")
+    eng.bind_session_state(store, "c")
+    assert eng.should_compress(90_000) is False and store.paused == {"c": 600}
+
+
+def test_every_override_takes_what_hermes_passes():
+    """Hermes v1.0.8 passed should_compress_info() an argument that 0.4.5 did not take, and every request failed
+    (issue 3). An override has to take each argument of the method it stands for."""
+    import engine
+
+    POSITIONAL, KEYWORD, ANY, NAMED = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD,
+                                       inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    checked, refused = 0, []
+    for name, ours in vars(engine.VccEngine).items():
+        stock = getattr(engine.ContextCompressor, name, None)
+        if name == "__init__" or not inspect.isfunction(ours) or not inspect.isfunction(stock):
+            continue
+        checked += 1
+        takes, passed = inspect.signature(ours).parameters, inspect.signature(stock).parameters
+        kinds = {p.kind for p in takes.values()}
+        for at, (arg, param) in enumerate(passed.items()):
+            if param.kind == NAMED and arg not in takes and KEYWORD not in kinds:
+                refused.append(f"{name}({arg}=...)")
+            if param.kind == ANY and list(takes)[at:at + 1] != [arg] and not {POSITIONAL, KEYWORD} <= kinds:
+                refused.append(f"{name}({arg})")
+    assert checked >= 8 and refused == []
+
+
+def test_vcc_on_ends_the_stored_cooldown_of_every_session_again(switch):
+    """While vcc was off, the summary model failed in both sessions. The second one had been seen before that."""
+    switch(True)
+    store, eng = PauseStore(), make_engine()
+    eng.update_model(**HOSTED)
+    for on, paused, compresses in ((True, {}, True), (False, {"a": 600, "b": 600}, False), (True, None, True)):
+        switch(on)
+        store.paused = store.paused if paused is None else dict(paused)
+        for session_id in ("a", "b"):
+            eng.bind_session_state(store, session_id)
+            assert eng.should_compress(90_000) is compresses, (on, session_id)
+    assert store.paused == {}
+
+
+@pytest.mark.parametrize("note", ["", "[Note: model was just switched from a to b via OpenRouter. Adjust your self-identification accordingly.]\n\n"])
+def test_a_long_run_on_one_request_lists_it_once(no_llm, note):
+    """Hermes puts a copy of the unfinished request behind each summary, with the note that came in front of it."""
+    import projector
+
+    def work():
+        return [m for m in long_session(14, output_chars=600) if m["role"] != "user"]
+
+    eng = make_engine()
+    messages = session([user("Set up the repo."), assistant("Done.")], [user(note + "Get the parser green.")], work())
+    for _ in range(4):
+        messages = eng.compress(messages, force=True)
+        told = projector.split_sections(summary_of(eng, messages))[1]
+        assert told[projector.LOG_HEADING].count("user: Get the parser green.") == 1
+        assert "just switched" not in told[projector.GOAL_HEADING] + told[projector.TASK_HEADING].partition(projector.GOAL_NOTE)[0]
+        messages = messages + work()
+    assert no_llm == []
+
+
+def test_a_note_of_hermes_is_not_the_task_under_the_summary(no_llm):
+    """The Webapp and the TUI store a model switch as a user row, and Hermes grounds the task in the newest one."""
+    import projector
+
+    switched = {**user("[System: The active model for this chat has changed to qwen via provider llama. From this point forward, use this "
+                       "runtime metadata when answering questions about what model/provider is active.]"), "display_kind": "model_switch"}
+    work = [m for m in long_session(12, output_chars=600) if m["role"] != "user"]
+    eng = make_engine()
+    out = eng.compress(session([switched, user("Get the build green."), assistant("On it.")], work[:12], [switched], work[12:],
+                               [user("And then?")]), force=True)
+    told = projector.split_sections(summary_of(eng, out))[1]
+    assert "Get the build green." in told[projector.TASK_HEADING] and "active model" not in told[projector.TASK_HEADING]
+    assert projector._goal_of(told) == "Get the build green." and no_llm == []
+
+
+@pytest.mark.parametrize("lines", [40, 49, 64, 90])
+def test_hermes_quotes_no_half_of_a_key_in_the_summary(no_llm, lines):
+    """Hermes quotes the user's messages under the summary, each cut to 4,000 chars before its redactor sees it. A
+    key block that lost its last line is not a secret to it any more."""
+    armor = "-----{} RSA " + "PRIVATE KEY-----"
+    key = f"{armor.format('BEGIN')}\n" + "\n".join(["MIIE" * 16] * lines) + f"\n{armor.format('END')}"
+    work = [m for m in long_session(12, output_chars=600) if m["role"] != "user"]
+    for text in ("Use this key for prod. " + "log line " * 110 + key, key + " log line" * 440, [{"type": "text", "text": "log line " * 110 + key}]):
+        eng = make_engine()
+        out = eng.compress(session([user("Set up the server."), assistant("Which key?"), {**user(""), "content": text}], work, [user("And then?")]),
+                           force=True)
+        summary = summary_of(eng, out)
+        assert "MIIE" not in summary and "log line" in summary
+    assert no_llm == []
+
+
+@pytest.mark.parametrize("first, last", [
+    ("-----BEGIN PGP {} BLOCK-----\n\n", "\n-----END PGP {} BLOCK-----"), ("PuTTY-User-Key-File-3: ssh-rsa\nPrivate" + "-Lines: 64\n", "\nPrivate-MAC: 00")])
+def test_no_part_of_a_pgp_or_putty_key_is_in_the_summary(no_llm, cc, first, last):
+    import random
+
+    draw = random.Random(1)
+    lines = ["QQ" + "".join(draw.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") for _ in range(62)) for _ in range(64)]
+    key = first.format("PRIVATE " + "KEY") + "\n".join(lines) + last.format("PRIVATE " + "KEY")
+    if re.search(r"QQ[A-Za-z0-9+/]{20}", cc._redact_compaction_text(key)):
+        pytest.skip("the redactor of this Hermes does not know such a key")
+    work = [m for m in long_session(12, output_chars=600) if m["role"] != "user"]
+    for text in (key + " log line" * 440, "log line " * 110 + key):
+        for rows in ([user(text)], terminal_turn("k", "cat key", text, 1)):
+            eng = make_engine()
+            out = eng.compress(session([user("Set up the server."), assistant("Which key?")], rows, work, [user("And then?")]), force=True)
+            assert not re.search(r"QQ[A-Za-z0-9+/]{20}", summary_of(eng, out))
+    assert no_llm == []
 
 
 def test_a_summary_hermes_prepared_ahead_is_not_used_while_vcc_writes_them(switch):

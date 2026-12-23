@@ -52,6 +52,7 @@ import json
 import os
 import random
 import re
+import string
 import sqlite3
 import statistics
 import sys
@@ -114,14 +115,23 @@ NOTICE = re.compile(r"\[IMPORTANT: Background process (\S+) (completed(?: normal
 NOTICE_START = "[IMPORTANT: Background process "
 FOOTER = re.compile(r"\n\n\[INTERNAL NOTIFICATION [^\n]*\]$")  # behind each row of the gateway's
 FRAME = re.compile(r"\[[^\n\]]*\]\s*")  # a line that an app puts in front, such as the folder of the chat
-REPORTS = (NOTICE_START, "[Background process ", "[ASYNC DELEGATION ", "[IMPORTANT: Watch patterns disabled ")
+# tui_gateway/chat_settings, gateway/run_agent, agent/shell_hooks and the watch patterns of process_registry:
+# what else Hermes stores under the user's role that is not a request
+ONE_LINERS = ("[System: The active model for this chat has changed to ", "[System: The user has cleared the personality overlay. ",
+              "[Note: model was just switched from ", "[Note: the session model override was cleared; ",
+              "[Note: the one-turn model override has ended. ", "[IMPORTANT: Watch-pattern ", "[IMPORTANT: Watch patterns disabled ")
+PERSONA = "[System: The user has changed the assistant's personality. "
+HOOK = "[IMPORTANT: Shell hook wake. Output "
+ASIDES = (*ONE_LINERS, PERSONA, HOOK)
+HOOK_BLOCK = re.compile(re.escape(HOOK) + r"(\S+?)\. .*?\n\[IMPORTANT: End of shell hook output \1\.\]", re.DOTALL)
+REPORTS = (NOTICE_START, "[Background process ", "[ASYNC DELEGATION ")
 NEXT_REPORT = re.compile(r"\n\n(?=" + "|".join(map(re.escape, REPORTS)) + ")")
 # ... ProcessNotificationBatch.render: several that ended together are one row
 BATCH = re.compile(r"\[IMPORTANT: \d+ background (?:processes|subagent delegations) completed\.[^\n]*\]\n\n")
 # gateway/run_notifications.py: the ends of one session's processes as a list, without their commands
 LIST = re.compile(r"\[IMPORTANT: \d+ background processes completed[^\n\]]*\n")
 LISTED = re.compile(r"^- (\S+): exit_code=(-?\d+), reason=(\S+)$", re.MULTILINE)
-UNFINISHED_REQUEST = "[STILL IN PROGRESS"
+UNFINISHED_REQUEST = re.compile(r"\s*(?:\[STILL IN PROGRESS[^\]]*\]\s*)+")
 
 STARTED, KILLED = "started in the background", "killed"
 NOT_RUN, REFUSED = "not run", "not run (refused)"
@@ -205,9 +215,15 @@ class Answer:
                         or bool(isinstance(rows, list) and rows and all(isinstance(r, dict) and r.get("error") for r in rows))
                         or (isinstance(job, dict) and job.get("execution_success") is False))
         exited = "" if self.exit_code is None else f" (exit {self.exit_code})"
+        told = {124: "[Command timed out after ", 130: "[Command interrupted]"}.get(self.exit_code)
+        last = str(data.get("output") or "").rstrip().rpartition("\n")[2]
+        stopped = self.tool in SHELL_TOOLS and told and (
+            last.startswith(told) and last.endswith("]") or str(data.get("error") or "").startswith("Command timed out after "))
         if (self.flagged or self.tool in SHELL_TOOLS) and (
                 data.get("status") in ("blocked", "pending_approval") or data.get("executed") is False):
             self._set(BAD, REFUSED)
+        elif stopped:  # by Hermes: the code is not the command's
+            self._set(BAD, UNFINISHED)
         elif self.flagged or (self.exit_code and not _not_an_error(data)):
             self._set(BAD, f"failed{exited}")
         elif self.exit_code == 0 and str(data.get("hint") or "").startswith(MASKED_HINTS):
@@ -226,6 +242,9 @@ class Answer:
             self.exit_code = int(stub.group(1))
             self.one_line = bool(re.search(r"-> exit 0, 1 lines? output", stub.group()))
             self._set(BAD if self.exit_code else OK, f"{'failed' if self.exit_code else 'succeeded'} (exit {self.exit_code})")
+            told = {124: r"\[Command timed out after [\d.]+s\]$", 130: r"\[Command interrupted\]$"}.get(self.exit_code)
+            if told and self.tool in SHELL_TOOLS and re.search(told, text):
+                self.run = UNFINISHED
         elif NEVER_RAN.match(text):
             self._set(BAD, NOT_RUN)
         elif MAY_HAVE_RUN.match(text):
@@ -313,6 +332,22 @@ def _as_text(value) -> str:
     return "" if value is None else str(value)
 
 
+def _whole_text(value) -> str:
+    if isinstance(value, dict):
+        return " ".join(f"{k}={_whole_text(v)}" for k, v in value.items())
+    return ", ".join(map(_whole_text, value)) if isinstance(value, (list, tuple)) else _as_text(value)
+
+
+def _digits(value) -> str:
+    """What stands behind a name that shows only a part of ``value``."""
+    return " #" + hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode("utf-8", "replace")).hexdigest()[:4]
+
+
+def _name(value) -> str:
+    text = _as_text(value)
+    return text if text == _whole_text(value) else text + _digits(value)
+
+
 def _arguments(raw) -> dict:
     return raw if isinstance(raw, dict) else (_object(raw) or {}) if isinstance(raw, str) else {}
 
@@ -331,7 +366,7 @@ def _unbridged(tool: str, args: dict) -> tuple[str, dict, str | None]:
         return tool, args, None
     if len(calls) == 1:
         return calls[0]["name"], _arguments(calls[0].get("arguments")), None
-    return tool, {}, "; ".join(f"{c['name']} {_as_text(_arguments(c.get('arguments')))}" for c in calls)
+    return tool, {}, "; ".join(f"{c['name']} {_name(_arguments(c.get('arguments')))}" for c in calls)
 
 
 # What names a call, for tools whose first telling argument is one of these. Two calls of one tool with the
@@ -347,24 +382,29 @@ def _target(tool: str, args: dict) -> str:
         sid = args.get("session_id")
         return f"{action} {sid}" if action and type(sid) in (str, int) and str(sid).strip() else action
     if tool.startswith("mcp_"):
-        return _as_text(args)
+        return _name(args)
     file = args.get("file_path") or args.get("path")
     if tool == "skill_view" and args.get("name") and file:
         return f"{args['name']} {file}"
-    if tool == "skill_manage" and isinstance(args.get("operations"), list):
-        named = (" ".join(_as_text(o[k]) for k in ("action", "name", "file_path") if o.get(k)) for o in args["operations"])
-        return ", ".join(dict.fromkeys(named))
+    if tool == "skill_manage" and (args.get("operations") or args.get("name")):
+        steps = args.get("operations") or [args]
+        named = (" ".join(_as_text(o[k]) for k in ("action", "name", "file_path") if o.get(k)) for o in steps[:20])
+        return ", ".join(dict.fromkeys(named)) + (_digits(steps) if len(steps) > 20 else "")
     if tool == "delegate_task" and (args.get("goal") or isinstance(args.get("tasks"), list)):
         tasks = args.get("tasks") if isinstance(args.get("tasks"), list) else [args]
-        return "; ".join(_as_text(t.get("goal")) for t in tasks)
+        return "; ".join(_as_text(t.get("goal")) for t in tasks[:8]) + (_digits(tasks) if len(tasks) > 8 else "")
     key = next((k for k in TARGET_KEYS if args.get(k)), None)
     if key in ("command", "cmd"):
         return _as_text(args[key])
     if key is None:
         rest = {k: v for k, v in args.items() if k != "action" and v not in (None, "", [], {})}
-        named = _as_text(next(iter(rest.values()))) if len(rest) == 1 and not action else _as_text(rest)
+        named = _name(next(iter(rest.values()))) if len(rest) == 1 and not action else _name(rest)
     else:
-        named = _as_text(args[key]) + (f" in {_as_text(args['path'])}" if key == "pattern" and args.get("path") else "")
+        named = _name(args[key])
+        if key == "pattern":
+            named += "".join(form.format(_as_text(args[k])) for k, form in (("path", " in {}"), ("file_glob", " ({})")) if args.get(k))
+        if action and args.get("job_id"):
+            named = f"{_as_text(args['job_id'])} {named}"
     return f"{action} {named}".strip()
 
 
@@ -388,12 +428,13 @@ class ToolCall:
 class Ending:
     """One run of a call that says how it ended, for Blocked and Errors & Fixes."""
 
-    def __init__(self, call: ToolCall, verdict: str | None, ref: str, index: int, cited: str, number: int, status: str | None, words: str):
+    def __init__(self, call: ToolCall, verdict: str | None, ref: str, index: int, cited: str, number: int, status: str | None, words: str,
+                 run: str | None = None):
         self.call, self.verdict, self.status, self.words = call, verdict, status, words
         self.ref, self.index = ref, index  # the row that says so
         self.cited = cited  # the row an entry about it cites: the call's, or the report's
         self.number = number  # calls in the order they were made
-        self.never_ran = bool(NEVER_RAN.match(words))
+        self.never_ran = run in (NOT_RUN, REFUSED)
 
 
 class Process:
@@ -428,29 +469,100 @@ class Notice:
 
 
 ERROR_NAME = re.compile(r"\b(?:[A-Z][A-Za-z0-9]*(?:Error|Exception)|E(?:NOENT|ACCES|NOSPC|PERM|EXIST|ADDRINUSE|CONNREFUSED|TIMEDOUT|NOTDIR|ISDIR|BUSY))\b")
-GREETING = re.compile(r"(?:hi+|hello|hey+|yo|howdy|hola|hallo|salut|bonjour|ciao|good (?:morning|afternoon|evening)|ping|test(?:ing)?)"
-                      r"(?:[ ,]+(?:there|hermes|again|all|you))?[\s!.,?:)]*", re.IGNORECASE)
+HELLO = re.compile(r"(?:hi+|hello|hey+|yo|howdy|hola|hallo|salut|bonjour|ciao|good (?:morning|afternoon|evening)|thanks|thank you)"
+                   r"(?:[ ,]+(?:there|hermes|again|all|you|so much|a lot))?(?!\w)", re.IGNORECASE)
+CHAT = re.compile(r"(?:how (?:are )?(?:you|things)(?: doing)?(?: today)?|how(?:s| is) it going|what(?:s| is) up|(?:are )?you there|how(?:re) (?:you|things)"
+                  r"(?: doing)?(?: today)?)", re.IGNORECASE)
+
+
+def _greets(text: str) -> bool:
+    """Whether a row only says hello, or tries whether anybody is there."""
+    bare = re.sub(r"^\W+|\W+$", "", text)
+    if bare.lower() in ("ping", "test", "testing"):  # and not "test()", "./test" or "/ping": code, a path, a command
+        front, _, tail = text.partition(bare)
+        return not set(front + tail.translate(dict.fromkeys(map(ord, "!.,?:)")))) & set(string.punctuation)
+    bare = bare.replace("'", "").replace("\u2019", "")
+    hello = HELLO.match(bare)
+    rest = re.sub(r"^\W+", "", bare[hello.end():]) if hello else bare
+    return bool(bare) and (not rest or bool(CHAT.fullmatch(rest)))
+
+
+def _aside(text: str) -> int:
+    """How long the aside is that ``text`` starts with; 0 when it starts with none, or with one that never ends."""
+    if text.startswith(ONE_LINERS):
+        line = text.partition("\n")[0].rstrip()
+        return len(line) if line.endswith(".]") else 0
+    if text.startswith(HOOK):
+        end = f"\n[IMPORTANT: End of shell hook output {text[len(HOOK):].partition('.')[0]}.]"
+        return text.find(end) + len(end) if end in text else 0
+    paragraphs, length = text.split("\n\n") if text.startswith(PERSONA) else [], 0
+    for paragraph in paragraphs:
+        length += len(paragraph)
+        if paragraph.rstrip().endswith("]"):
+            return len(text[:length].rstrip())
+        length += 2
+    return 0
+
+
+def _asides_behind(text: str) -> tuple[str, list[str]]:
+    """(``text`` without the asides at its end, those). The output of a background process can end like one: then
+    the notice in front of it would not be closed."""
+    asides = []
+    while True:
+        body = FOOTER.sub("", text)
+        starts = [body.rfind("\n\n") + 2, body.rfind("\n\n" + PERSONA) + 2]
+        starts += [m.start() for m in HOOK_BLOCK.finditer(body) if m.end() == len(body) and body[:m.start()].endswith("\n\n")]
+        at = next((at for at in sorted(starts) if at > 1 and 0 < _aside(body[at:]) == len(body) - at), None)
+        if at is None:
+            return text, asides
+        left = body[:at].rstrip()
+        work = _work_reports(left)[0] if not left.endswith("]") else []
+        if work and not work[-1].words.startswith("[ASYNC DELEGATION "):
+            return text, asides
+        text, asides = left, [body[at:], *asides]
 
 
 def _reports(text: str) -> tuple[list[Notice], str]:
-    """(the reports of Hermes's in a user row, what the user wrote in it). Hermes joins two user rows in a row
-    with a blank line. A notice ends in "]"."""
+    """(the reports and asides of Hermes's in a user row, what the user wrote in it). An aside is Hermes's when it
+    stands at either edge of the user's words; between two of their paragraphs it is a quote."""
+    text, front = text.strip(), []
+    while size := _aside(text):
+        front.append(text[:size])
+        text = re.sub(r"^\[INTERNAL NOTIFICATION [^\n]*\]", "", text[size:].strip()).strip()
+    text, back = _asides_behind(text)
+    if text.startswith(HOOK):  # it never ends: what the hook printed may be anything
+        return [*map(Notice, front), Notice(text), *map(Notice, back)], ""
+    found, words = _work_reports(text)
+    if not found:
+        return [*map(Notice, front), *map(Notice, back)], words
+    around, words = _reports(words) if words else ([], "")
+    if not found[-1].sid and not found[-1].words.startswith(REPORTS):
+        return [*map(Notice, front), *around, *found, *map(Notice, back)], words
+    last, behind = _asides_behind(found[-1].words) if found[-1].words.startswith(REPORTS) else ("", [])
+    return [*map(Notice, front), *around, *found[:-1], Notice(last) if behind else found[-1], *map(Notice, behind), *map(Notice, back)], words
+
+
+def _work_reports(text: str) -> tuple[list[Notice], str]:
+    """The same for the reports on background work. Hermes joins two user rows in a row with a blank line. A
+    notice ends in "]"."""
     text = text.strip()
     batch = BATCH.match(text)
     if LIST.match(text) and not batch:
         found = list(LISTED.finditer(text))
         return [Notice(text[m.end():n.start() if n else len(text)], m) for m, n in zip(found, [*found[1:], None])], ""
+    if not text:
+        return [], ""
     if not batch and not text.startswith(REPORTS):
         at = next((m.start() for m in re.finditer(r"(?<=\n)\[", text)
                    if NOTICE.match(text, m.start()) or BATCH.match(text, m.start()) or LIST.match(text, m.start())
-                   or text.startswith("[ASYNC DELEGATION ", m.start())), None)
+                   or text.startswith(REPORTS[2:], m.start())), None)
         framed = at is not None and not FRAME.sub("", text[:at])
         if at is None or not (framed or text[:at].endswith("\n\n")):
             return [], text
-        found, after = _reports(text[at:])
+        found, after = _work_reports(text[at:])
         return found, "\n\n".join(filter(None, ("" if framed else text[:at].strip(), after)))
     parts, after = [FOOTER.sub("", part) for part in NEXT_REPORT.split(text[batch.end() if batch else 0:])], ""
-    if parts[-1].startswith("[IMPORTANT: ") and not parts[-1].endswith("]"):
+    if not parts[-1].startswith("[ASYNC DELEGATION ") and not parts[-1].endswith("]") and "]\n\n" in parts[-1]:
         parts[-1], _, after = parts[-1].rpartition("]\n\n")
         parts[-1] += "]"
     return [Notice(part) for part in parts], after
@@ -458,8 +570,9 @@ def _reports(text: str) -> tuple[list[Notice], str]:
 
 def _request(text: str, user_text=None) -> tuple[str, bool]:
     """(the user's words in a user row, whether the row is Hermes's copy of a request it has not finished)."""
-    copied = text.lstrip().startswith(UNFINISHED_REQUEST)
-    text = text.lstrip().partition("]")[2].strip() or text if copied else text
+    copied = UNFINISHED_REQUEST.match(text)
+    text = _reports(text[copied.end():])[1] or text if copied else text
+    copied = copied is not None
     return (user_text(text) or text) if user_text else text, copied
 
 
@@ -555,12 +668,11 @@ class Ledger:
         return ToolCall(ref, index, number, tool, args, self.norm(target), printed_target(self.p, target))
 
     def _user_row(self, ref, index, msg, text, real_user, user_text) -> None:
-        first = msg.get("_merged_turn_prefix")  # what the row held before Hermes joined the next one to it
-        if first and text.startswith(first):
-            halves = [_reports(first), _reports(text[len(first):])]
-            notices, words = halves[0][0] + halves[1][0], "\n\n".join(filter(None, (halves[0][1], halves[1][1])))
-        else:
-            notices, words = _reports(text)
+        copy = UNFINISHED_REQUEST.match(text)
+        notices, words = self._parts(msg, text, copy.end() if copy else 0)
+        if copy and words:  # the asides were told with the request it repeats
+            notices = [n for n in notices if not n.words.startswith(ASIDES)]
+            words = copy.group() + words
         if notices:
             self.notices[ref] = notices
             self.log_lines += len(notices)
@@ -573,11 +685,29 @@ class Ledger:
             text = words
         elif real_user is not None and not real_user(msg):
             return
+        text = words or text
         text, copied = _request(text, user_text)
         if self.norm(text):
             said = any(self.norm(text)[:60] == self.norm(earlier)[:60] for _, earlier, _ in self.requests)
             self.log_lines += not (copied and said)
             self.requests.append((ref, text, copied))
+
+    @staticmethod
+    def _parts(msg: dict, text: str, start: int) -> tuple[list[Notice], str]:
+        """The reports and the user's words of a row, read apart where Hermes noted what it joined."""
+        spans, first = msg.get("_merged_turn_spans"), msg.get("_merged_turn_prefix")
+        if msg.get("display_kind") == "personality_switch" and text.startswith(PERSONA) and NOTICE_START not in text:
+            return [Notice(text)], ""
+        parts, at = [], 0
+        for _, size in spans if isinstance(spans, list) and all(isinstance(s, list) and len(s) == 2 and isinstance(s[1], int) for s in spans) else ():
+            parts.append(text[at:at + size])
+            at += size + 2
+        if at - 2 != len(text) or len(parts) < 2:
+            parts = [first, text[len(first) + 2:]] if first and text.startswith(first + "\n\n") else [text]
+        exact = at - 2 == len(text)
+        parts[0] = parts[0][start:]
+        read = [([Notice(p)], "") if exact and p.startswith(PERSONA) and p.endswith("]") else _reports(p) for p in parts]
+        return [n for notices, _ in read for n in notices], "\n\n".join(words for _, words in read if words)
 
     def _tool_row(self, ref, index, msg, call, answer, touched) -> None:
         tool = str((call.tool if call else None) or msg.get("tool_name") or msg.get("name") or "tool")
@@ -620,7 +750,7 @@ class Ledger:
                 return
         if answer.verdict != OPEN:
             self.endings.setdefault((tool, call.shown), []).append(
-                Ending(call, answer.verdict, ref, index, call.ref, call.number, status, words))
+                Ending(call, answer.verdict, ref, index, call.ref, call.number, status, words, answer.run))
 
     def _process_ended(self, given: str, command: str, end: str, status, ref: str, index: int, words: str) -> bool:
         """File the end of a background process under the command it ran. A process ends once."""
@@ -978,7 +1108,7 @@ class Checker:
 
     def _requests(self, task: str, goal: str, ledger: Ledger) -> list[Entry]:
         said = [*ledger.before, *(text for _, text, copied in ledger.requests if not copied)] or [text for _, text, _ in ledger.requests[:1]]
-        first = next((i for i, text in enumerate(said) if not GREETING.fullmatch(text.strip())), len(said) - 1)
+        first = next((i for i, text in enumerate(said) if not _greets(text)), len(said) - 1)
         latest = ledger.requests[-1][1] if ledger.requests else ledger.before[-1] if ledger.before else NO_REQUEST
         goal, noted = goal.removesuffix(GOAL_NOTE).strip(), goal.endswith(GOAL_NOTE)
 
@@ -988,7 +1118,7 @@ class Checker:
 
         out = [Entry(task, [quoted(task, latest)], of="task")]
         if said or goal:
-            later = bool(said) and ledger.norm(latest)[:60] != ledger.norm(said[first])[:60]
+            later = len(said) > first + 1 or bool(said) and ledger.norm(latest)[:60] != ledger.norm(said[first])[:60]
             out += [Entry(goal, [quoted(goal, said[first]) if said else MISMATCHED], of="goal"),
                     Entry(GOAL_NOTE if noted else goal, [VERIFIED if noted == later else MISMATCHED], of="note")]
         return out
@@ -1674,7 +1804,10 @@ def run(args) -> int:
         return 0 if ok else 1
     refs = report["reference_integrity"] = reference_integrity(projector, Path(args.state_db), Path(args.workdir))
     print(json.dumps(report, indent=1))
-    Path(args.workdir, "proofs.json").write_text(json.dumps(report, indent=1))
+    out = Path(args.workdir, "proofs.json")
+    out.touch(mode=0o600)
+    out.chmod(0o600)  # it names sessions; also when an older version made the file
+    out.write_text(json.dumps(report, indent=1))
     return 0 if ok and refs["resolved_to_original_message"] == refs["references"] else 1
 
 

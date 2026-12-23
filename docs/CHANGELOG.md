@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.6.1
+
+Fixes from a review of 0.6.0 against its own changelog: places where a summary did not do what that text says. Each fix has a test that fails on 0.6.0.
+
+**What a summary says**
+
+- **A refused retry no longer hides the real failure.** When a command failed and its retry was refused or waited for approval, Blocked showed the refusal and lost the error. It shows the error now, also when the failure is reported after the refusal or, for a command, stands in the first messages of the session. Once that failure is fixed by a run from before the refused call, the refused call is open again. (After a compaction in between, only Commands Run says so: a summary holds one Blocked entry per call.)
+- **More of Hermes's own notes are results, not requests:** a changed model or personality in the Webapp, Desktop and TUI, a shell hook that woke the session (Hermes v1.0.8), and the state of the watch patterns. A model switch before the first request became the goal, and one after the last request became the task. A request in the same row as such a note is read without it, also in the copy that Hermes makes of an unfinished request.
+- **A command that Hermes stopped did not finish.** A timeout (exit 124) or an interrupt (exit 130) of Hermes's reads `did not finish (effect unknown)`. The same code from the command itself is still `failed (exit 124)`.
+- **More calls that differ are told apart:** MCP calls whose seventh argument differs (new in 0.6.0), an `update` of two scheduled jobs with one prompt, searches with another file pattern, one file name in two skills, long lists of URLs. A success of one "fixed" the failure of the other. Where an entry cannot show all arguments it ends in a short hash (`#3f2a`). One effect at the update: a failure that 0.6.0 listed under the shorter name of such a call stays in Blocked, even when the call works later.
+- A long command that a summary of 0.5.0 lists as failed is listed once when it fails again, not twice.
+- **The goal:** "Hey, how are you?", "thanks" and a wave are greetings too. "test all", "./test" and "/ping" are requests. The note that later requests exist is also there when the latest request repeats the first.
+- A write that worked but left a lint error says so in its log line. (That is so since 0.6.0 and was not in this file.)
+
+**Safety**
+
+- A private key in a very long message or output is redacted wherever it stands. It was looked for in the first 200,000 chars only, so the end of one that crossed that line could be quoted. PGP and PuTTY keys are now looked for as well before a text is cut, on every Hermes whose redactor knows them. The section in which Hermes quotes your messages under a summary of vcc's no longer has a part of a key either.
+- Documented: while vcc writes the summaries it ends the pause that Hermes stores with a session when its summary model fails. That changes a field in `state.db`, through Hermes's own method.
+
+**In Hermes**
+
+- That stored pause is ended for every session an engine serves, each time vcc takes over. It was ended for the first one only, so in the next one a compaction could still be held back.
+
+**For developers**
+
+- `bench/proofs.py` has the same rules, written apart from the projector, and six more written sessions. Both are also tested against user rows built from known parts, because once both had the same mistake. On 4,400 random sessions it finds 847 wrong places in the summaries of 0.6.0 and 27 in those of 0.6.1 (`docs/BACKLOG.md` item 31). On 21 real sessions, of 2,589 statements none contradicts the stored messages.
+- Of 174 outputs on 29 saved sessions, 161 are the same as with 0.6.0, byte for byte. The other 13 are in six sessions: a command that timed out, the note under a goal, and failures that were listed twice. Speed is the same.
+- A test checks that every method the engine overrides takes each argument that Hermes's own takes. It would have found [issue 3](https://github.com/danbiocchi/hermes-vcc-engine/issues/3) (0.4.5 on Hermes v1.0.8) at once.
+- `bench/bench.py`, `bench/proofs.py` and `bench/accuracy.py` write their results at mode 0600, as documented.
+- Tested with 979 tests on Hermes v0.21.7 and 19 later releases up to v1.0.8.
+
 ## 0.6.0
 
 A summary under pressure keeps some of everything, says what happened in more cases, and is right about more of it. Found by a fresh review of 0.5.0 against Hermes's source, by a new checker that reads the stored messages without the projector's code, and by an independent review of the result. Each fix has a test.
@@ -232,7 +263,7 @@ Tests and tools:
 - **For a Hermes the engine does not know, the fallbacks hold.** Found in the last review, which read the whole runtime code:
   - In passthrough (a Hermes build missing a seam, so every summary is Hermes's own) the summariser's window did not cap the compaction trigger, so compaction could start late and hand the summariser more than its window holds. It caps it now, as in stock Hermes; the status already said vcc was not engaged.
   - `AuxiliaryExplicitCancellation`, which the summary step imports from Hermes, is checked at startup like the other seams. A Hermes without it would have failed every compaction. Every release the plugin supports has it.
-  - A Hermes that passes the summary step or the trigger check an argument the engine does not know gets its own summary and its own check, with one warning, instead of a failed compaction. With `fallback_to_llm: false` no model is called for it: the projection runs without the argument.
+  - A Hermes that passes the summary step or the trigger check an argument the engine does not know gets its own summary and its own check instead of a failed compaction. For the summary step that is said in one warning. With `fallback_to_llm: false` no model is called for it: the projection runs without the argument.
   - The idle hold answers Hermes's gate only when the probe finds the gate it knows. A gate under the same name that the probe found changed (one that reads a field of a real cooldown state, say) still got the hold, and could have failed every idle pass while the status said nothing was held. It gets Hermes's real answer now.
   - The fast anchor index uses its line prefilters only for a pattern Hermes compiles with Python's default flags. One with other flags (`re.IGNORECASE`, say) is scanned in full, so it still finds what Hermes finds.
 - The engine reads Hermes's config through the one loader in `vcc/toggle.py`; it had a copy of it.

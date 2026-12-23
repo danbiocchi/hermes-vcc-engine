@@ -5,7 +5,7 @@ Enable with ``context.engine: vcc`` in config.yaml. See README.md.
 
 import os
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 
 def register(ctx) -> None:

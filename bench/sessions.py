@@ -250,8 +250,8 @@ def failing_session(t, one_in: int, rounds: int, seed: int = 11) -> list[dict]:
 
 
 def once_misread(t) -> list[tuple]:
-    """(name, session) or (name, session, rows of the first compaction) of the forms that 0.5.0, or 0.6.0 while
-    it was made, told wrong."""
+    """(name, session) or (name, session, rows of the first compaction) of the forms that 0.5.0, 0.6.0 while it was
+    made, or 0.6.0 itself told wrong."""
     one, two = "proc_00aa11bb22d1", "proc_00aa11bb22d2"
 
     def shell(cid: str, command: str, answer, **more) -> list[dict]:
@@ -261,6 +261,23 @@ def once_misread(t) -> list[tuple]:
         return [t.assistant("", [t.call(cid, "process", action="poll", session_id=sid)]),
                 t.result(cid, t.process_polled(sid, command, "1 failed", code), "process")]
 
+    def step(cid: str, name: str, answer, /, **args) -> list[dict]:
+        entry = {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+        return [t.assistant("", [entry]), t.result(cid, answer, name)]
+
+    def failed_and_worked(cid: str, name: str, first: dict, second: dict) -> list[dict]:
+        return [*step(cid, name, {"error": "503 from the service"}, **first), *step(cid + "x", name, {"success": True}, **second)]
+
+    switched = ("[System: The active model for this chat has changed to small via provider local. From this point forward, use this "
+                "runtime metadata when answering questions about what model/provider is active.]")
+    woken = ("[IMPORTANT: Shell hook wake. Output 1f2e. The async_rewake hook for post_tool_call exited 2 after 3s and woke this session. "
+             "The text up to the end marker for output 1f2e is that command's output.]\n\n3 lint errors\n"
+             "[IMPORTANT: End of shell hook output 1f2e.]")
+    persona = ("[System: The user has changed the assistant's personality. From this point forward, adopt the following persona and respond "
+               "accordingly: You are a pirate [arr].\n\nSay less.]")
+    denied = ran("", -1, status="blocked", error="BLOCKED: the user denied this command.")
+    six = dict.fromkeys("abcdef", 1)
+    again_asked = [t.user("Run the tests."), *shell("g1", "make test", ran("ok")), t.user("Now the docs."), *shell("g2", "make docs", ran("ok"))]
     both = [t.user("Build a and b."), *shell("b1", "make a", t.background_started(one), background=True),
             *shell("b2", "make b", t.background_started(two), background=True)]
     ends = notice(one, "make a", 0, "fine"), notice(two, "make b", 2, "linker error")
@@ -296,6 +313,38 @@ def once_misread(t) -> list[tuple]:
         ("a fix reported after a compaction and followed by a new failure", [
             *late, t.user("Go on."), t.user(notice(one, "make all", 0, "built")),
             *shell("l3", "make all", ran("disk full", 2))], len(late)),
+        ("notes of Hermes's own around the requests", [
+            t.user(switched), t.user("Hey, how are you?"), t.assistant("Fine. What is next?"), t.user("Fix the parser."),
+            *shell("w1", "make check", ran("ok")), t.user(woken + "\n\nThe lint errors can wait."),
+            *shell("w2", "make docs", ran("ok")), t.user("Ship it.\n\n" + switched), *shell("w3", "make release", ran("ok")), t.user(switched)]),
+        ("requests that end as a note of Hermes's does", [
+            t.user(persona + "\n\nRename the tag to [draft]"), *shell("q1", "make check", ran("ok")),
+            t.user(woken + "\n\nReplace\n\n[1, 2]\n\nwith a tuple."), *shell("q2", "make fmt", ran("ok")),
+            t.user("[STILL IN PROGRESS: this request is not finished yet.]\n" + woken + "\n\nReplace\n\n[1, 2]\n\nwith a tuple."),
+            *shell("q3", "make docs", ran("ok")),
+            t.user(f"The app shows this:\n\n{switched}\n\nHide it. See [12]"), *shell("q4", "make ui", ran("ok")),
+            t.user(f"{switched}\n\nShip it [now]\n\n{switched}")]),
+        ("the first request once more", [*again_asked, t.user("Run the tests."), *shell("g3", "make test", ran("ok"))], len(again_asked)),
+        ("a real failure replaced by a refused retry", [
+            t.user("Install it."), *shell("r1", "make install", ran("undefined symbol foo", 2)), *shell("r2", "make install", denied),
+            *shell("r3", "make deb", t.background_started(one), background=True), *shell("r4", "make deb", denied),
+            t.user(notice(one, "make deb", 2, "disk full"))]),
+        ("commands that Hermes stopped", [
+            t.user("Build it."), *shell("t1", "make slow", ran("compiling\n[Command timed out after 180s]", 124)),
+            *shell("t2", "make watch", ran("watching\n[Command interrupted]", 130)),
+            *shell("t3", "timeout 5 make slow", ran("compiling", 124)),
+            *shell("t4", "make long", "[terminal] ran `make long` -> exit 124, 3 lines output | last: [Command timed out after 180s]"),
+            *shell("t5", "make tail", "[terminal] ran `make tail` -> exit 130, 3 lines output | last: [Command interrupted]")]),
+        ("calls that differ in what their entry does not show", [
+            t.user("Look into it."), *failed_and_worked("c1", "mcp_db_query", {**six, "table": "users"}, {**six, "table": "orders"}),
+            *failed_and_worked("c2", "cronjob_manage", {"action": "update", "job_id": "j1", "prompt": "Send it."},
+                               {"action": "update", "job_id": "j2", "prompt": "Send it."}),
+            *failed_and_worked("c3", "search_files", {"pattern": "TODO", "path": "src", "file_glob": "*.py"},
+                               {"pattern": "TODO", "path": "src", "file_glob": "*.js"}),
+            *failed_and_worked("c4", "skill_manage", {"action": "write_file", "name": "s1", "file_path": "a.md"},
+                               {"action": "write_file", "name": "s2", "file_path": "a.md"}),
+            *failed_and_worked("c5", "web_extract", {"urls": [f"https://x.test/{i}" for i in range(9)]},
+                               {"urls": [f"https://x.test/{i}" for i in (*range(8), 9)]})]),
         ("an error name at the start of a line", [
             t.user("Run it."), *shell("e1", "python x.py", ran('Traceback (most recent call last):\n  File "x.py", line 1\nKeyError: \'a\'', 1))]),
     ]

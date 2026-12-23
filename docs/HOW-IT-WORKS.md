@@ -287,12 +287,12 @@ After compaction an agent mostly needs: what the user asked, which files it touc
 | Section | Built from | Code |
 |---|---|---|
 | Historical Task Snapshot / Goal | the last / the first request of the session, across compactions. A greeting is not the goal, and a note says when later requests exist | `project`, `_merge_previous`, `_goal_of` |
-| Blocked | failed calls with no later success of the same call, in the order of each call's latest failure, with the newest 20 of the previous summary's | `_project_turns`, `_merge_previous` |
+| Blocked | failed calls with no later success of the same call, in the order of each call's latest failure, with the newest 20 of the previous summary's. A long command as 0.5.0 cut it is matched too | `_project_turns`, `_merge_previous` |
 | Errors & Fixes | failed calls that succeeded later, in these turns or after a compaction | `_project_turns`, `_background_exit`, `_settle`, `_blocked_key` |
 | Error Names Seen | `*Error`, `*Exception` and errno names in tool output, first sighting | `_error_names` |
 | Relevant Files | path arguments of file tools and the files a result names. A failed call reads `write failed (not written)` and the like; a file named by relative and by full path is listed once | `_paths_in`, `_files_of`, `_commit_paths`, `_add_file` |
 | Commands Run | shell commands with how each run ended, in order, merged with the runs earlier summaries list (section 6 has the wording) | `_outcome`, `_outcome_text`, `_parse_outcome`, `_settle` |
-| Detailed Session Log | one line per message, oldest first. Answers to a `clarify` question are user lines; notices about background work are results, not requests | `_project_turns`, `_mark_lines`, `_fit` |
+| Detailed Session Log | one line per message, oldest first. Answers to a `clarify` question are user lines; notices about background work and Hermes's other notes in the user role (a changed model or personality, a shell hook that woke the session, the state of the watch patterns) are results, not requests. A note is one at either edge of a row; between two paragraphs of the user's it is a quote | `_project_turns`, `_mark_lines`, `_fit` |
 
 A model writing prose decides what matters and may drop something. These rules include every item until a cap is reached (section 6), and they come out the same on every run.
 
@@ -388,7 +388,7 @@ The stock template asks for Key Decisions, Constraints & Preferences, Active Sta
 
 A call **failed** when its result has a non-zero exit code, an error, `success: false`, or only failed pages, tasks or jobs inside. "Error Names Seen" lists names found in any tool output, also in a successful `grep` that printed `ImportError`.
 
-A failure is **fixed** when the same call succeeds later: the same tool with the same target, as printed on the call line. A fix that ran another command leaves the failure in Blocked. The target is the command, `pattern in path` for a search, all arguments for an MCP tool, and the skill or job a call is about. A target over 160 chars is cut and ends in four digits of its hash (`#3f2a`), so two long commands that differ only in the middle stay two commands.
+A failure is **fixed** when the same call succeeds later: the same tool with the same target, as printed on the call line. A fix that ran another command leaves the failure in Blocked. The target is the command, `pattern in path (file pattern)` for a search, all arguments for an MCP tool, and the skill or job a call is about. A long list of arguments is shown up to its sixth, a long list of values up to its eighth, and then ends in four digits of a hash of the whole (`#3f2a`). A target over 160 chars is cut and ends in such digits too, so two long commands that differ only in the middle stay two commands.
 
 A call made through Hermes's bridge for deferred tools (`tool_call`: most MCP and plugin tools, `process_manage`, `session_search`) is read as the tool it runs. Only the leading JSON object of a result is the tool's; notes that Hermes appends to it (the `AGENTS.md` of a folder seen for the first time, a loop warning) do not count.
 
@@ -399,8 +399,8 @@ Commands Run says how each run ended, in these words:
 | `succeeded (exit 0)`, `failed (exit 1)` | the recorded exit code |
 | `succeeded (exit 1)` | Hermes marks the code as not an error: a grep with no match, a diff that found a difference, a false `test`. The log line quotes Hermes's note |
 | `likely failed (exit 0 of a pipe or fallback)` | Hermes's own hint says that the 0 is that of `tail`, `|| echo` or a test runner that hides failures, and the output shows one. Counts as failed |
-| `did not finish (effect unknown)` | the call timed out or was interrupted. Counts as failed |
-| `not run (refused)`, `not run` | the user or a rule refused it, or it still waits for approval; it was skipped, or the tool does not exist. Fixes nothing, and does not hide an earlier failure of the call |
+| `did not finish (effect unknown)` | the call was interrupted, or Hermes stopped the command (its timeout, exit 124; an interrupt, exit 130). Counts as failed |
+| `not run (refused)`, `not run` | the user or a rule refused it, or it still waits for approval; it was skipped, or the tool does not exist. Fixes nothing, and does not hide an earlier failure of the call, also one that is reported after it |
 | `started in the background (proc_…)`, then its real end or `killed` | see below |
 | `outcome not kept` | Hermes replaced the result with a stub that does not say. Neither a failure nor a fix |
 | `ran (no exit code)`, `no result recorded` | nothing says how it ended |
@@ -494,9 +494,9 @@ Each summary is read back and merged into the next one, so what the rules above 
 
 ### Unit and integration tests
 
-`pytest -q` runs 795 tests (`tests/`). None of them needs a model, a network or private data, and `HERMES_HOME` is a temporary folder that is removed at the end (`tests/conftest.py`).
+`pytest -q` runs 979 tests (`tests/`). None of them needs a model, a network or private data, and `HERMES_HOME` is a temporary folder that is removed at the end (`tests/conftest.py`).
 
-- **The projector** (`test_projector.py`, `test_reading.py`) needs nothing but Python. `test_reading.py` has a test for each thing 0.6.0 reads or says differently. Several tests generate sessions: chains of compactions compared with one projection of the same session, 500 sessions with one command run in front and in the background in random order (no failure may be hidden), hostile text in every place a transcript can carry it, and the size limit at every budget.
+- **The projector** (`test_projector.py`, `test_reading.py`) needs nothing but Python. `test_reading.py` has a test for each thing 0.6.0 and 0.6.1 read or say differently. Several tests generate sessions: chains of compactions compared with one projection of the same session, 500 sessions with one command run in front and in the background in random order (no failure may be hidden), hostile text in every place a transcript can carry it, and the size limit at every budget. `test_bench.py` builds 6,000 user rows from known requests, notes and notices and checks that the projector and the checker each find those parts.
 - **The engine** (`test_engine.py`, `test_payload.py`) needs a Hermes checkout (`HERMES_AGENT_DIR`) and is skipped without one. It runs full `compress()` passes on Hermes's own code, with a function in place of the summary model that fails the test when it is called. It loads the plugin through Hermes's loader, types `/vcc` through the command dispatchers of the gateway, the Webapp and the TUI, and drives Hermes's own prune and idle routes with each option off and on. The results of background commands are built with Hermes's own process registry, so a change of their form in a Hermes update fails a test.
 - **The switch** (`test_toggle.py`) and **the benchmarks' own arithmetic** (`test_bench.py`, `test_questions.py`) need no Hermes.
 
@@ -506,37 +506,37 @@ A test is skipped on a Hermes release that does not have what it tests.
 
 What it checks is in section 5a. How it is run:
 
-- `--synthetic` runs in CI in a few seconds, with no Hermes and no private data. The sessions are 18 written ones, with every form of result, stub and notice the projector reads, and 6 random ones (`--seeds N` for more). Each is projected once, and in three consecutive parts with each summary handed to the next. The exit code is 1 when any statement does not match its rows, when a planted error is not rejected, or when a kind of error found no entry to be planted in. This is the projector alone, without Hermes's redaction and the sections it appends (`bench/chain.py` runs the engine).
+- `--synthetic` runs in CI in a few seconds, with no Hermes and no private data. The sessions are 24 written ones, with every form of result, stub and notice the projector reads, and 6 random ones (`--seeds N` for more). Each is projected once, and in three consecutive parts with each summary handed to the next. The exit code is 1 when any statement does not match its rows, when a planted error is not rejected, or when a kind of error found no entry to be planted in. This is the projector alone, without Hermes's redaction and the sections it appends (`bench/chain.py` runs the engine).
 - Without `--synthetic` the same runs on the frozen private corpus. It also opens every `[#N]` of the vcc summaries in `state.db` with Hermes's own `session_search`, on a snapshot copy that is deleted afterwards.
 - `--windows [file]` runs the frozen compaction windows of `bench/certainty.py` through the real `compress()` on a throwaway home, with the summary model call replaced by a function that raises. It counts what the size limit cost and checks the statements of the same turns projected without the previous summary, whose rows are not in the window.
 - It prints counts, positions and `[#N]` ids, never text.
 
 Words in the output: `verified`; `mismatched`; `not_checkable` (the rows do not say); `same_target_other_arguments` (the fix is a call of the same tool on the same target with other arguments, for example another patch of the same file); `partly_in_an_entry_left_out_earlier` (an earlier summary left the entry out for size, and the count line says so).
 
-Measured for 0.6.0, at 6,000 and 23,592 chars together:
+Measured for 0.6.1, at 6,000 and 23,592 chars together:
 
 | | generated, one projection | generated, three in a row | real sessions, one projection | real sessions, three in a row |
 |---|---|---|---|---|
-| sessions | 24 | 24 | 21 | 21 |
-| log lines | 2,242 of 2,242 | 2,216 of 2,216 | 1,335 of 1,335 | 1,320 of 1,320 |
-| goal, task and note | 144 of 144 | 144 of 144 | 126 of 126 | 126 of 126 |
-| command entries | 240 of 242 | 252 of 256 | 417 of 417 | 418 of 418 |
-| file verbs | 285 of 335 | 301 of 351 | 304 of 304 | 307 of 308 |
-| open failures | 173 of 173 | 173 of 173 | 104 of 104 | 103 of 103 |
+| sessions | 30 | 30 | 21 | 21 |
+| log lines | 2,407 of 2,407 | 2,381 of 2,381 | 1,335 of 1,335 | 1,320 of 1,320 |
+| goal, task and note | 180 of 180 | 180 of 180 | 126 of 126 | 126 of 126 |
+| command entries | 272 of 274 | 284 of 288 | 417 of 417 | 418 of 418 |
+| file verbs | 289 of 339 | 305 of 355 | 304 of 304 | 307 of 308 |
+| open failures | 197 of 197 | 197 of 197 | 104 of 104 | 103 of 103 |
 | fixes | 111 of 126 | 121 of 138 | 4 of 6 | 4 of 6 |
 | error names | 22 of 22 | 22 of 22 | 45 of 45 | 48 of 48 |
-| counts | 288 of 288 | 288 of 288 | 252 of 252 | 252 of 252 |
-| planted errors rejected | 2,486 of 2,486, both columns together | | 1,606 of 1,606, both columns together | |
+| counts | 360 of 360 | 360 of 360 | 252 of 252 | 252 of 252 |
+| planted errors rejected | 2,794 of 2,794, both columns together | | 1,612 of 1,612, both columns together | |
 
 The rest is not checkable, or a fix by a call with other arguments. All 856 `[#N]` references in 41 stored summaries of real sessions open the right message.
 
-Version 0.6.0 of the reader was written against Hermes's source and not against the projector. That found 11 mistakes in the projector that its own tests had not, and the run on real sessions four more. In 1,040 further random sessions, 400 in three compactions and 640 in six, one summary is wrong in one place: it leaves out the fix of a call that never started. An independent review in three rounds then found 18 more mistakes. 17 are fixed, each with a test; the last one is item 31 in the [backlog](BACKLOG.md). Since then, in 22,000 random sessions of commands in the background with the first messages kept out of the first summary, no entry in Blocked is wrong, and the runs of a command are miscounted in eight.
+Version 0.6.0 of the reader was written against Hermes's source and not against the projector. That found 11 mistakes in the projector that its own tests had not, and the run on real sessions four more. In 1,040 further random sessions, 400 in three compactions and 640 in six, one summary is wrong in one place: it leaves out the fix of a call that never started. An independent review in three rounds then found 18 more mistakes. 17 are fixed, each with a test; the last one is item 31 in the [backlog](BACKLOG.md). A review of 0.6.0 against its own changelog found what 0.6.1 fixes. The reader has those rules too, again written apart from the projector. On the same 4,400 random sessions, once and in two to six compactions, it finds 847 wrong places in the summaries of 0.6.0 and 27 in those of 0.6.1, 25 of them a "fixed" line that is missing or misplaced where several runs of one command overlap (item 31). In 51,000 random sessions with refused, skipped and stopped commands, cut into up to four compactions, every open failure and every run is right.
 
 ### Compactions in a row (`bench/chain.py`)
 
 What a second and later compaction says. No model and no private data; everything is generated.
 
-- **Three compactions against one.** Cut as Hermes cuts: the first messages stay out of the first summary and join at the second. On 23 sessions the goal and all 1,788 log lines are the same, in the same order. Seven of 403 list entries are told differently: a process that ended, or a file that was named by another path, after the compaction that listed it.
+- **Three compactions against one.** Cut as Hermes cuts: the first messages stay out of the first summary and join at the second. On 29 sessions the goal and all 1,870 log lines are the same, in the same order. Eight of 433 list entries are told differently: a process that ended, or a file that was named by another path, after the compaction that listed it.
 - **After an upgrade** (`--before <older checkout>`): the older version writes the summary of the first two thirds of a session and both versions merge the last third into it. With 0.5.0 as the older one, at 8,000, 13,104 and 19,660 chars, 0.6.0 states 111, 145 and 160 files (0.5.0: 26, 64, 105) and 35, 55 and 60 commands (5, 5, 28), with the same 58 of 58 user lines.
 - **Through the engine**: the real `compress()`, four times in a row, on a throwaway home. Every message carries a number in its text, so the order of the log is read from the text and not from row ids, which Hermes issues again. No line of a newer row stands in front of an older one, no request is repeated, and the goal is the first request, also when each compaction is done by a new engine. (0.5.0: 6 repeated request lines, and 3 wrong goals after a restart.)
 
@@ -834,11 +834,11 @@ If a memory provider plugin gives Hermes text to preserve at compaction time (`o
 What the plugin's runtime code (`__init__.py` and the `vcc/` folder) does and doesn't do:
 
 - **Network:** it makes no network calls of its own, and no model call on the normal path. If `fallback_to_llm` is on and a summary raises an error, Hermes's own summary call runs for that pass, to the model Hermes is configured to use. The same call runs for a hosted model when `only_local_models` or `/vcc off` routes it to the stock summary.
-- **Files:** it reads Hermes's `config.yaml` through Hermes's `load_config_readonly`. The only file it writes is `<HERMES_HOME>/vcc_state.json`, and only when someone types `/vcc on`, `off` or `default`: one boolean, written atomically at mode 0600 (`default` deletes it). Engines read that file at each compaction check (one `stat` while it hasn't changed). It doesn't open `state.db` itself. When Hermes hands it messages without their database ids (the messaging gateway and the API server do), it asks Hermes's session store for the ids of this session's messages.
+- **Files:** it reads Hermes's `config.yaml` through Hermes's `load_config_readonly`. The only file it writes is `<HERMES_HOME>/vcc_state.json`, and only when someone types `/vcc on`, `off` or `default`: one boolean, written atomically at mode 0600 (`default` deletes it). Engines read that file at each compaction check (one `stat` while it hasn't changed). It doesn't open `state.db` itself. When Hermes hands it messages without their database ids (the messaging gateway and the API server do), it asks Hermes's session store for the ids of this session's messages. While vcc writes the summaries it also ends, once per session and after `/vcc on`, the pause that Hermes stores with a session when its summary model fails (`_clear_compression_failure_cooldown`, a field of the session's row in `state.db`): the pause is about a model that is not used.
 - **Nothing else:** it starts no subprocesses, shell commands or background threads, reads no credentials, reads one environment variable, `HERMES_PLUGIN_HOST_PROCESS`, by which Hermes marks its plugin host (outside Hermes, in tests and tooling, `vcc/toggle.py` also falls back to `HERMES_HOME` to find its state file), and has no telemetry or self-update. It uses the Python standard library only.
 - **Session history:** it works only on the message list Hermes passes in. It never modifies or deletes messages; archiving is Hermes's own behavior. So is the folder `<HERMES_HOME>/cache/pruned/`, where Hermes v0.23.3 and later save a copy of every tool result a compaction or a prune replaces. The plugin writes nothing there and, by default, keeps Hermes's prune between compactions off and holds the compaction Hermes would start on an idle chat that is under its threshold (section 8).
 - **Untrusted tool output is treated as data.** ANSI escapes, control characters and bidi characters are stripped. Chat-template markers (`<|im_start|>`, `[INST]`, `<<SYS>>`, `<think>` and those of other common models) are neutralized, and so are quoted `MEDIA:` directives and the strings by which Hermes finds the edges of a summary. Quoted text, a path or a tool name can't open a new `##` section. Fuzz tests cover these.
-- **Secrets:** Hermes's own redactor (`_redact_compaction_text`) sees every quoted text before it is cut, because half a token or a key without its last line no longer looks like a secret, and the finished summary once more. Tests cover both. What that redactor does not recognise is not redacted.
+- **Secrets:** Hermes's own redactor (`_redact_compaction_text`) sees every quoted text before it is cut, because half a token or a key without its last line no longer looks like a secret, and the finished summary once more. Of a text over 400,000 chars the first and the last 200,000 are searched for key blocks, and nothing between them is quoted. Key blocks are also masked in the messages the engine hands Hermes for the section that quotes the user. Tests cover both. What that redactor does not recognise is not redacted.
 - **Failure handling:** at startup, if any Hermes internal the engine needs is missing, it runs as the stock compressor and logs a warning. If a summary raises an error, that pass falls back to the stock LLM summary. On 2 of 71 benchmark windows with no user-written messages, Hermes's own provenance check rejected the summary and the pass fell back.
 - **Hermes internals:** the engine uses private `ContextCompressor` methods (`_generate_summary`, `_augment_summary_lean`, `_ground_historical_task_snapshot`, `_derive_trigger`, `_apply_threshold_tokens_cap`, `_scan_window_handoffs` and others), and private helpers and constants in `agent.context_compressor` (redaction, skill markers, `_typed_user_text`, `resolve_model_threshold`), `agent.conversation_compression`, `agent.auxiliary_client`, `agent.agent_init`, `session_rules.turns` and `agent.skill_commands`. The idle hold (section 8) overrides `get_active_compression_failure_cooldown` and recognises one caller, `_compressor_blocked` in `agent.prompt_cache_lifecycle.edge`, by the module and function name of the calling frame. The projector also reads the shapes of some Hermes tool results: the one-line terminal stub with its archive pointer, the Skill Safety Rule Hermes can append after it, the answers for background commands, and the `exit_code_meaning` field of a terminal result (`tools/terminal_tool_result.py`). The tests build each of these with Hermes's own code, so a change in a Hermes update fails them. These aren't a documented plugin API and can change in a Hermes update. That is why the startup check and fallback exist, and why the idle hold checks its gate and reports it in the status. The engine is built and tested against the default in-process mode. With `plugins.isolation: host`, `/vcc` is registered and the idle hold does not work, which the status says.
 
