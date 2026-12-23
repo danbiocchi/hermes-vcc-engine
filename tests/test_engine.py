@@ -2065,11 +2065,12 @@ def test_an_automatic_compaction_is_projected_as_if_no_focus_was_given(monkeypat
     assert without_archive_list(summary) == without_archive_list(reference)
     assert call["body"] == seen[1]["body"]
 
-    # as a topic the same hint would have changed the summary, and no user turn gives way to it
+    # a topic would have changed the summary, and no user turn gives way to it
     kwargs = {**call["kwargs"], "budget_chars": 10**9}
     everything = engine.projector.project(call["turns"], **kwargs)
     users = whole_lines(everything, USER_LINE)
-    assert engine.projector.project(call["turns"], **{**call["kwargs"], "focus": hints[0]}) != call["body"]
+    old = next(line for line in whole_lines(everything, r"^\[#\d+\] → .*$") if line not in call["body"])
+    assert engine.projector.project(call["turns"], **{**call["kwargs"], "focus": old}) != call["body"]
     assert len(users) >= 10 and whole_lines(call["body"], USER_LINE) == users
     # every failure is still told: open ones in Blocked, retried ones in Errors & Fixes or in its count
     fitted, whole = (engine.projector.split_sections(text)[1] for text in (call["body"], everything))
@@ -2284,17 +2285,79 @@ def test_a_smaller_protected_head_is_counted_as_it_is(monkeypatch, no_llm):
     assert all(chain.FIRST_REQUEST in r["goal"] for r in rounds[1:])
 
 
-def test_after_a_restart_the_order_stays_as_it_was(monkeypatch, no_llm):
-    """A new engine has not seen the head, Hermes's tail marker is gone and the row ids are new. It
-    cannot tell head rows from carried tail rows, so it moves nothing, at any compaction."""
+@pytest.mark.parametrize("with_user_turns", [True, False], ids=["several requests", "one request"])
+def test_a_restarted_engine_finds_the_head_by_what_the_summary_says(monkeypatch, no_llm, with_user_turns):
+    """A new engine has not seen the head, Hermes's tail marker is gone and the row ids are new. The first
+    summary names the head's request as the Goal and has no log line of it; no later summary is like that."""
     chain = load_chain()
-    rounds = four_compactions(monkeypatch, chain, resume=True)
-    assert [r["older"] for r in rounds] == [0, 0, 0, 0]
-    counts = [chain._order_counts(after["lines"], before["lines"]) for before, after in zip(rounds, rounds[1:])]
-    assert all(c["newer_lines_before_the_previous_summary"] == 0 for c in counts)
-    # The one misplacement of the second compaction (the head logged after the summary's lines) is
-    # carried along. The third and fourth add no new one.
-    assert [c["lines_out_of_order"] for c in counts] == [1, 1, 1]
+    rounds = four_compactions(monkeypatch, chain, with_user_turns=with_user_turns, resume=True)
+    assert [r["older"] for r in rounds] == [0, 3, 0, 0]
+    for before, after in zip(rounds, rounds[1:]):
+        counts = chain._order_counts(after["lines"], before["lines"])
+        assert counts["lines_out_of_order"] == counts["newer_lines_before_the_previous_summary"] == 0
+        assert chain.FIRST_REQUEST in after["goal"] and chain.FIRST_REQUEST in after["lines"][0]
+
+
+@pytest.mark.parametrize("tail", [0, 1], ids=["summary in its own row", "summary merged into a tail row"])
+def test_a_restarted_engine_writes_what_the_running_one_writes(monkeypatch, no_llm, tail):
+    chain = load_chain()
+    numbered = chain._Session()
+    eng = chain_engine(protect_last_n=2)
+    messages = eng.compress(session(numbered.segment(True, first=True), [numbered.user("And the docs?")] * tail), force=True)
+    messages += numbered.segment(True)
+    copied = copy.deepcopy(messages)
+    for row in copied:
+        row.pop("_compaction_tail", None)
+    fresh = chain_engine(protect_last_n=2)
+
+    def said(engine, rows):  # without the names of the archive files, of which each engine writes its own
+        return [line for line in summary_of(engine, engine.compress(rows, force=True)).splitlines() if "/cache/pruned/" not in line]
+
+    assert said(eng, messages) == said(fresh, copied)
+    assert eng.get_status()["vcc_older_turns"] == fresh.get_status()["vcc_older_turns"] == 3
+
+
+def test_a_restarted_engine_moves_nothing_without_proof(monkeypatch, no_llm):
+    """Each guard, on the layout of a second compaction that a new engine meets."""
+    chain = load_chain()
+    numbered = chain._Session()
+    first = chain_engine().compress(session(numbered.segment(True, first=True)), force=True)
+    messages = copy.deepcopy(first) + numbered.segment(True)
+    for row in messages:
+        row.pop("_compaction_tail", None)
+    eng = chain_engine()
+    (at,) = [i for i, m in enumerate(messages) if eng._is_context_summary_message(m)]
+    end = len(messages) - 4
+
+    def noted(change=None, start=1):
+        rows, fresh = copy.deepcopy(messages), chain_engine()
+        if change:
+            change(rows)
+        fresh._scan_window_handoffs(rows, start, end, rows[start:end])
+        return fresh._vcc_older_rows
+
+    assert noted() == messages[1:at] and at == 4
+    assert noted(start=2) is None  # the window does not open with the request
+    assert noted(lambda rows: rows[1].update(content="(seq1) Another request.")) is None  # not the Goal
+    assert noted(lambda rows: rows[2].update(_compaction_tail=True)) is None  # a row Hermes carried in the tail
+    assert noted(lambda rows: rows.insert(at + 2, copy.deepcopy(rows[at]))) is None  # two summaries
+    assert noted(lambda rows: rows[at].update(content=rows[at]["content"].replace("oldest first", "newest first"))) is None
+
+    def logged(rows):  # the log has the request: a later summary, and the row in front of it is Hermes's copy
+        line = next(x for x in rows[at]["content"].splitlines() if x.startswith("[#"))
+        rows[at]["content"] = rows[at]["content"].replace(line, f"[#1] user: {rows[1]['content']}\n{line}")
+
+    assert noted(logged) is None
+
+    def times(*stamps):
+        def stamp(rows):
+            for row, t in zip(rows[1:at + 1], stamps):
+                row["timestamp"] = t
+        return stamp
+
+    assert noted(times(10.0, 11.0, 12.0, 20.0)) and noted(times(10, 11, 12, 12))
+    assert noted(times(10.0, 11.0, 21.0, 20.0)) is None  # a row that is newer than the newest one in the summary
+    assert noted(times(10.0, None, 21.0, 20.0)) and noted(times(True, True, True, False))  # no times to go by
 
 
 def test_rows_in_front_of_the_summary_are_not_trusted_without_proof(monkeypatch, no_llm):
@@ -2333,7 +2396,7 @@ def test_rows_in_front_of_the_summary_are_not_trusted_without_proof(monkeypatch,
     eng.compression_count -= 1
     assert noted() == messages[1:4]
 
-    assert noted(engine=chain_engine()) is None  # an engine that never saw the head (a restart)
+    assert noted(engine=chain_engine()) == messages[1:4]  # one that never saw the head reads it from the summary
 
     # A head that does not open with a user turn names no first request.
     eng2 = chain_engine()
@@ -2543,11 +2606,8 @@ def test_the_chain_measurement_runs_through_the_engine(monkeypatch, no_llm, caps
     assert chain.failed_checks(whole) == [] and list(whole) == ["four_compactions_through_the_engine"]
     report = whole["four_compactions_through_the_engine"]
     assert set(report) == set(chain.ENGINE_RUNS)
-    for name in ("several_user_turns", "several_user_turns_ids_reissued", "one_request"):
-        assert report[name]["summaries"] == 3
-        assert report[name]["lines_out_of_order"] == report[name]["goal_is_not_the_first_request"] == 0
-    assert report["resumed"]["lines_out_of_order"] == 3  # nothing is moved without proof
-    for key in ("newer_lines_before_the_previous_summary", "repeated_user_lines", "goal_is_not_the_first_request"):
+    assert all(run["summaries"] == 3 for run in report.values())
+    for key in ("lines_out_of_order", "newer_lines_before_the_previous_summary", "repeated_user_lines", "goal_is_not_the_first_request"):
         assert all(run[key] == 0 for run in report.values()), key
     assert no_llm == []
 

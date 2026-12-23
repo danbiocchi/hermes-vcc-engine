@@ -9,10 +9,7 @@ Known problems and planned work. Item numbers stay as they are, because the chan
 | 13 | Hermes compacts an idle chat at half the configured threshold | Hermes behaviour | held by the engine; needs a Hermes setting |
 | 27 | A `/compress` from the Webapp or Desktop for a chat whose agent is loaded gets Hermes's stock summary | Hermes behaviour | medium for Webapp and Desktop users |
 | 7 | Does an agent continue a task as well after several compactions? | evaluation | medium |
-| 20 | After a restart between the first and the second compaction, the first messages are logged after newer ones | gap | low |
-| 17 | A typed `/compress` topic made of common words matches most of the log | gap | low |
 | 29 | Hermes caps a summary at 5% of the window, so `budget_ratio` above `0.05` has no effect | Hermes behaviour | low |
-| 30 | Reasons are found by English words only | gap | low |
 | 31 | With a small size limit, two runs of one command can be counted as one | gap | low |
 | 33 | Rows that Hermes joined without noting their lengths are split by rules | gap | low |
 
@@ -36,21 +33,11 @@ Not affected: automatic compaction, `/compress` typed in a messaging chat, and a
 
 `bench/certainty.py` asks factual questions. `bench/continuation.py` runs the real Hermes CLI through a small coding task whose context crosses the trigger several times. The first run (2026-10-26, a local 27B model, two variants, one run per engine) showed no failure to continue with either engine: tests pass 2 of 2, the changed instruction followed 2 of 2, no passed command run again, no fixed error reported as open. That is too few runs to rank them, at about 30 minutes each. One run with 0.6.0 (2026-12-22, a local 35B model, a third variant, three compactions): the tests pass, the report is right, the changed instruction was followed, setup ran once, nothing that had passed was run again, and no fixed error was reported as open.
 
-### 20. After a restart between the first and the second compaction, the first messages are logged after newer ones
-
-Hermes keeps the first messages of a session out of the first summary, and they join the window at the second. The engine puts them in front of the previous summary when the same engine object saw the first compaction. After a restart in between there is nothing to compare with: the session database gives every row that a compaction keeps a new id, and Hermes marks the rows it carries over only in memory. The log lines are then out of order in that one place.
-
-### 17. A typed `/compress` topic made of common words matches most of the log
-
-A line is kept for a topic when it contains one of the topic's first 12 words of four or more letters. `/compress the file tests` matches nearly everything and so prefers nothing. Whole-word matching or a list of common words would help; neither has been measured. Since 0.6.0 requests, open failures, files and commands each have a share of a full summary that the lines a topic matches cannot take. Beyond that share those lines still come before older files and commands.
+A run with 0.6.1 (2026-12-22, the same model, a fourth variant, nine compactions, 90 minutes) ended early. The tests passed, the changed instruction was followed, setup ran once and nothing that had passed was run again. The report was wrong: the agent had counted by eye, found the difference itself and was reading the logs again when the context went over the model's window. Hermes had stopped compacting by then. The benchmark compacts from 16,000 tokens, three long logs in the tail that Hermes keeps are more than that, and Hermes stops after two compactions that leave a session over the threshold, whichever engine writes the summary. The last summary had the fixed error as fixed. Before the next run the threshold has to go up, or the logs have to be shorter.
 
 ### 29. Hermes caps a summary at 5% of the window
 
 `_compute_summary_budget` allows at most 5% of the context window, and the engine never asks for more than Hermes allows. `budget_ratio` can therefore make a summary smaller, not larger: its default of `0.06` means "whatever Hermes allows", up to `max_budget_tokens`.
-
-### 30. Reasons are found by English words only
-
-When an assistant text has to be cut, sentences with words such as "because", "instead of" or "next step" are kept first. In another language the text is cut to its beginning and end, as before 0.6.0.
 
 ### 31. With a small size limit, two runs of one command can be counted as one
 
@@ -94,6 +81,9 @@ Hermes joins user rows that follow each other. From v1.0.8 on it notes the lengt
 | 26 | At the second compaction Hermes's own task snapshot names the session's first request | handled in 0.5.0; a test says when Hermes changes it |
 | 28 | Several open background runs of the same command could not be told apart in a later compaction | 0.6.0: a summary gives the process id of each. Only summaries of 0.5.0 and older have none |
 | 32 | Outcomes were compared as the text they are printed as | after 0.6.1: one small type prints a run and reads it back |
+| 20 | After a restart between the first and the second compaction, the first messages were logged after newer ones | after 0.6.1: the previous summary itself says that they are not in it yet |
+| 17 | A typed `/compress` topic made of common words matched most of the log | after 0.6.1: the rarest words count first, up to a sixth of the log |
+| 30 | Reasons were found by English words only | after 0.6.1: German, French, Spanish, Portuguese, Italian and Russian too |
 
 ## By design
 

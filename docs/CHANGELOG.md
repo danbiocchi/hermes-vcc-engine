@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **After a restart the log stays in order.** When Hermes was restarted between the first and the second compaction, the first messages of the session were logged behind newer ones. The previous summary itself shows that they are not in it yet, so a new engine now puts them where they belong. A session that opens with a bare greeting, or that repeats its first request word for word, is as before.
+- **`/compress <topic>` with common words helps.** The word that is in the fewest log lines counts first, and the others only while no more than a sixth of the log matches. "file" and "tests" in a topic made nearly every line preferred, and so none. With one rare word among common ones, 53% of its lines are kept, 39% before (35 real sessions).
+- **Sentences that give a reason are found in more languages** when a long reply has to be cut: German, French, Spanish, Portuguese, Italian and Russian, besides English.
+- Without a restart, a topic or such a text no summary changes: 174 outputs on 29 saved sessions and 4,000 on random ones are the same, byte for byte.
+- For developers: `bench/continuation.py` no longer counts a session that Hermes ended as an answer, and `bench/chain.py` also fails on a line out of order after a restart.
 - For developers: how a run of a command ended is a small type (`_Run` in `vcc/projector.py`) with one place that prints it and one that reads it back. It was text that seven places searched for words. No summary changes: 174 outputs on 29 saved sessions and 42,428 on random ones are the same as with 0.6.1, byte for byte.
 
 ## 0.6.1

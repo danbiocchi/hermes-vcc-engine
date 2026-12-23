@@ -35,9 +35,7 @@ left after five compactions. This script asks three other questions:
 
 Exit code 1 when a check fails: a Goal or a log that three compactions tell differently from one; a summary after
 an upgrade that breaks one of the rules of bench/fit.py; in any engine run, a line of a newer row before a line of
-the previous summary, a repeated user line or a Goal that is not the first request; or, in the three runs with one
-engine, a line out of order. A new engine did not see which rows were the protected head, so ``resumed`` can log
-them behind the summary.
+the previous summary, a repeated user line, a Goal that is not the first request or a line out of order.
 """
 
 from __future__ import annotations
@@ -298,7 +296,7 @@ def failed_checks(report: dict) -> list[str]:
             failed.append(f"{name}: a line of a newer row is before a line of the previous summary")
         if run["repeated_user_lines"] or run["goal_is_not_the_first_request"]:
             failed.append(f"{name}: a user line said twice, or a Goal that is not the first request")
-        if name != "resumed" and run["lines_out_of_order"]:
+        if run["lines_out_of_order"]:
             failed.append(f"{name}: a line out of order")
     return failed
 

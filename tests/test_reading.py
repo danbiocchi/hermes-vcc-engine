@@ -1021,6 +1021,29 @@ def test_a_long_reply_keeps_the_sentences_that_give_reasons():
     assert p.Limits().assistant_chars + 100 < len(line) < p.Limits().reply_chars + 40
 
 
+@pytest.mark.parametrize("sentence", [
+    "Wir bleiben bei SQLite, weil der Server kein Postgres hat.",
+    "Die Ursache war ein voller Datenträger auf dem Runner.",
+    "On garde SQLite parce qu'il n'y a pas de Postgres sur le serveur.",
+    "Le cache est vidé au lieu d'être relu à chaque requête.",
+    "Seguimos con SQLite porque el servidor no tiene Postgres.",
+    "El script de despliegue no funciona con la clave nueva.",
+    "Ficamos com SQLite em vez de Postgres neste servidor pequeno.",
+    "Teniamo SQLite perché sul server non è installato Postgres.",
+    "Оставляем SQLite, потому что на сервере нет Postgres.",
+])
+def test_reasons_are_found_in_other_languages_too(sentence):
+    around = "Lorem ipsum dolor sit amet, consectetur adipiscing elit sed do. "
+    text = around * 12 + sentence + " " + around * 12
+    assert len(sentence) >= 40 and sentence in p.excerpt_reasons(text, 400)
+    assert p.excerpt_reasons(around * 24, 400) == p.clean(around * 24, 400)
+
+
+def test_the_words_of_other_languages_are_whole_words():
+    for text in ("the weilgold files", "a decisory step", "the porquerolles host", "chosen", "besides the ursachen list"):
+        assert not p._REASON_RE.search(text), text
+
+
 def test_the_kept_sentences_of_a_reply_do_not_overlap_its_start_and_end():
     """0.6.0's first version could print the words between two pieces twice."""
     import random
@@ -1039,6 +1062,23 @@ def test_the_kept_sentences_of_a_reply_do_not_overlap_its_start_and_end():
             at = found + len(piece.strip())
         cut += out != p.clean(text, limit)
     assert cut > 100  # the sentences were used, or this tested nothing
+
+
+def test_the_common_words_of_a_topic_do_not_drown_its_rare_one():
+    """A word that nearly every line has preferred nearly every line, and so none (BACKLOG item 17)."""
+    turns = [user("go")]
+    for i in range(150):
+        words = f"websocket handshake {i}" if i % 25 == 3 else f"part {i}"
+        turns += terminal_turn(f"c{i}", f"cat notes/file{i}.txt", f"{words} of the file and its tests " + "x" * 80)
+    kept = [line for line in log(project(turns, budget_chars=6000, focus="the websocket file tests")) if "websocket" in line]
+    assert len(kept) == 6
+    # Alone the common words are all there is to go by: the rarest of them still counts.
+    assert p._on_topic(["the file a", "the file b", "a test file"], ("file", "test")) == {2}
+    assert p._on_topic(["the file a", "the file b"], ("file",)) == {0, 1}
+    assert p._on_topic(["one", "two"], ("file",)) == p._on_topic(["one"], ()) == set()
+    # Two rare words both count.
+    texts = ["parser"] + ["docker"] + ["plain file"] * 20
+    assert p._on_topic(texts, ("file", "docker", "parser")) == {0, 1}
 
 
 def test_a_topic_given_with_compress_reaches_the_lines_of_earlier_summaries():

@@ -969,16 +969,10 @@ def test_the_chain_gate_flags_each_condition(chain, monkeypatch, capsys):
     assert chain.failed_checks({"projector": {"chained_against_one": same}, "four_compactions_through_the_engine": runs}) == []
     for key in same:
         assert len(chain.failed_checks({"projector": {"chained_against_one": {**same, key: 1}}})) == 1
-    for name, key, flagged in (("in_one_process", "newer_lines_before_the_previous_summary", True),
-                               ("resumed", "newer_lines_before_the_previous_summary", True),
-                               ("in_one_process", "lines_out_of_order", True),
-                               ("in_one_process", "goal_is_not_the_first_request", True),
-                               ("resumed", "goal_is_not_the_first_request", True),
-                               ("in_one_process", "repeated_user_lines", True),
-                               ("resumed", "repeated_user_lines", True),
-                               ("resumed", "lines_out_of_order", False)):      # a new engine moves no row without proof
-        report = {"four_compactions_through_the_engine": {**runs, name: {**clean, key: 1}}}
-        assert bool(chain.failed_checks(report)) is flagged, (name, key)
+    for name in runs:
+        for key in clean:
+            report = {"four_compactions_through_the_engine": {**runs, name: {**clean, key: 1}}}
+            assert chain.failed_checks(report), (name, key)
     # The exit code is the gate's.
     monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setattr(chain, "projector_part", lambda projector, before: {"compared": before is not None})
@@ -1265,6 +1259,21 @@ def test_the_idle_measurement_exits_by_its_checks(capsys):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="file modes")
+def test_a_session_that_hermes_ended_is_no_answer(monkeypatch):
+    """The first run with 0.6.1 was scored as "names the fixed error as open". Hermes had ended the session."""
+    import types
+
+    monkeypatch.setitem(sys.modules, "hermes_bootstrap", types.ModuleType("hermes_bootstrap"))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    judge = load("continuation").judge_answer
+    ended = ("This conversation has grown too long for some-model to read, and Hermes couldn't shrink it enough "
+             "automatically. Start a new session with /new.")
+    assert judge(ended, "ImportError") == {"answered": False, "fixed_error_reported_unresolved": False}
+    assert judge("NONE", "ImportError") == {"answered": True, "fixed_error_reported_unresolved": False}
+    assert judge("The importerror is still open.", "ImportError") == {"answered": True, "fixed_error_reported_unresolved": True}
+    assert judge("I am not sure.", "ImportError") == {"answered": True, "fixed_error_reported_unresolved": True}
+
+
 def test_the_golden_file_is_private_also_when_it_was_not(bench, tmp_path):
     """It names sessions."""
     path = tmp_path / "golden.json"

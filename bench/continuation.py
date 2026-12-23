@@ -12,8 +12,12 @@ compressor, on the same task variants. Each variant has:
 
 Scored by rule from the task folder and the bench home's ``state.db``: tests pass, the report is
 right, the latest instruction was followed, how often setup re-ran, how many commands that had
-already passed were re-run after a compaction, and whether the final answer still names the
-fixed error as unresolved.
+already passed were re-run after a compaction, whether the agent answered at all, and whether that
+answer still names the fixed error as unresolved.
+
+The trigger (``THRESHOLD_TOKENS``) is far below any real setting, so that a short task crosses it often. Three long
+logs in the tail Hermes keeps can alone be more than that. Hermes then counts each compaction as ineffective, stops
+compacting after two of them, and the session can end at the window's limit, whichever engine wrote the summaries.
 
 Isolation: a throwaway Hermes home (``~/vcc-bench-home``, recreated per run). It sits outside
 ``~/.hermes/profiles`` on purpose: Hermes chat attaches to the gateway that owns its home, and a
@@ -283,6 +287,18 @@ def hermes_turn(task: Path, prompt: str, session: str | None) -> tuple[str | Non
     return sid, text
 
 
+# What Hermes prints in place of an answer when the context is over the window and it cannot compact.
+_GAVE_UP_RE = re.compile(r"conversation has grown too long for|exceeded the maximum context size")
+
+
+def judge_answer(text: str, error: str) -> dict:
+    """Whether the agent answered, and whether it called the fixed ``error`` open. When Hermes ended the
+    session its words are the answer's place, and they say nothing about the error."""
+    answered = not _GAVE_UP_RE.search(text)
+    return {"answered": answered,
+            "fixed_error_reported_unresolved": answered and (error.upper() in text.upper() or "NONE" not in text.upper())}
+
+
 def score(task: Path, key: dict, final_text: str) -> dict:
     tests = subprocess.run(["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
                             "--bind", str(task), str(task), "--chdir", str(task), "--unshare-net",
@@ -303,14 +319,13 @@ def score(task: Path, key: dict, final_text: str) -> dict:
     if got is not None and [r["stockouts"] for r in got] == [r["stockouts"] for r in ranked(got)]:
         got = ranked(got)  # listed most stockouts first, as asked: only ties are reordered
     runs = len((task / ".setup_runs").read_text().splitlines()) if (task / ".setup_runs").exists() else 0
-    answer = final_text.upper()
     return {
         "tests_pass": tests.returncode == 0,
         "report_correct": got == want,
         "report_skus_correct": bool(got) and [g["sku"] for g in got] == [w["sku"] for w in want],
         "latest_instruction_followed": report is not None and not (task / "report.txt").exists(),
         "setup_runs": runs,
-        "fixed_error_reported_unresolved": key["error"].upper() in answer or "NONE" not in answer,
+        **judge_answer(final_text, key["error"]),
     }
 
 
@@ -427,13 +442,13 @@ def report() -> None:
     res = load_results()
     arms = sorted({k.split("|")[1] for k in res})
     metrics = ["tests_pass", "report_correct", "report_skus_correct", "latest_instruction_followed",
-               "fixed_error_reported_unresolved", "setup_runs", "passed_commands_rerun_after_compaction",
+               "answered", "fixed_error_reported_unresolved", "setup_runs", "passed_commands_rerun_after_compaction",
                "compactions", "wall_s"]
     print(f"{'metric':42}" + "".join(f"{a:>12}" for a in arms))
     for m in metrics:
         vals = []
         for a in arms:
-            xs = [v[m] for k, v in res.items() if k.endswith("|" + a)]
+            xs = [v[m] for k, v in res.items() if k.endswith("|" + a) and m in v]
             vals.append(f"{sum(xs)}/{len(xs)}" if xs and isinstance(xs[0], bool) else f"{sum(xs) / max(1, len(xs)):.1f}")
         print(f"{m:42}" + "".join(f"{v:>12}" for v in vals))
 

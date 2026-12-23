@@ -174,10 +174,17 @@ def _one_word(text: str, limit: int) -> str:
 
 
 # Words that mark a sentence worth keeping when an assistant text has to be cut: why something was done,
-# what did not work, what is left to do. English only; any other text is cut to head and tail.
+# what did not work, what is left to do. In a language that is not here a text is cut to head and tail.
 _REASON_RE = re.compile(
     r"\b(?:because|instead of|rather than|decided|chose|turns out|root cause|next step|remaining|still (?:need|fail|missing)"
-    r"|(?:does|did|do|will|can|could)(?:n['\u2019]t| ?not) work|(?:reason|cause|problem) (?:is|was))\b", re.IGNORECASE)
+    r"|(?:does|did|do|will|can|could)(?:n['\u2019]t| ?not) work|(?:reason|cause|problem) (?:is|was)"
+    # German, French, Spanish, Portuguese, Italian, Russian
+    r"|weil|anstatt|stattdessen|entschieden|liegt daran|ursache|nächster? schritt|noch offen|funktionier(?:t|te|en) nicht"
+    r"|parce que?|au lieu d(?:e|u|es)?|plutôt que?|décidé|la cause|prochaine étape|il reste|ne (?:fonctionne|marche) pas"
+    r"|porque|en (?:lugar|vez) de|decidí|decidimos|decidido|la causa|(?:próximo|siguiente) paso|queda por|no funciona"
+    r"|em vez de|ao invés de|decidi|a causa|próximo passo|não funciona"
+    r"|perché|invece di|deciso|prossimo passo|resta da|non funziona"
+    r"|потому что|вместо|решили?|причина|следующий шаг|осталось|не работает)\b", re.IGNORECASE)
 _SENTENCE_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 
 
@@ -1475,6 +1482,20 @@ def _focus_terms(focus: Optional[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(words))[:12]
 
 
+def _on_topic(texts: Sequence[str], terms: Sequence[str]) -> set[int]:
+    """Which of ``texts`` a typed topic is about. The rarest of its words count first, and the others only
+    while no more than a sixth of the texts match: a word that is nearly everywhere ("file", "tests") tells
+    nothing apart, and with everything preferred nothing is."""
+    lowered = [text.lower() for text in texts] if terms else []
+    found = sorted((hits for term in terms if (hits := {i for i, text in enumerate(lowered) if term in text})), key=len)
+    matched: set[int] = set()
+    for hits in found:
+        if matched and 6 * len(matched | hits) > len(texts):
+            break
+        matched |= hits
+    return matched
+
+
 @dataclass(slots=True)
 class _Background:
     """A process that runs in the background, known by its session id."""
@@ -2376,9 +2397,8 @@ def _mark_lines(lines: list[_Line], focus: tuple[str, ...]) -> list[_Line]:
         if line.kind == "user" and i and out[i - 1].kind == "assistant" \
                 and len(line.text.partition(" user: ")[2]) <= _SHORT_REPLY:
             out[i - 1].keep = True
-        if focus and not line.keep:
-            lowered = line.text.lower()
-            line.keep = any(term in lowered for term in focus)
+    for i in _on_topic([line.text for line in out], focus):
+        out[i].keep = True
     return out
 
 
@@ -2724,6 +2744,30 @@ def _fit(proj: _Projection, session_id: str, limits: Limits, budget: int) -> str
                         + ([elide(newest.text, _SHORT)] if newest else []), budget)
 
 
+def _requests(rows: Iterable[Any], user_text: Optional[Callable[[str], str]]) -> list[str]:
+    """What the user asked for in ``rows``, which are all theirs."""
+    return [w for m in rows if isinstance(m, Mapping)
+            for raw in [_split_row(m)[0]]
+            for w in [_own_words(raw, user_text)[0]] if w.strip()]
+
+
+def is_unlogged_head(requests: Sequence[Any], previous: Optional[str], limits: Limits = Limits(),
+                     user_text: Optional[Callable[[str], str]] = None) -> bool:
+    """Whether the rows that hold ``requests``, all in front of ``previous`` in the context, are older than
+    everything ``previous`` says.
+
+    Hermes keeps the first messages of a session out of the first summary. That summary names their request
+    as the Goal and has no log line of it. Every later summary has the line."""
+    if not _is_own_summary(previous):
+        return False
+    sections = split_sections(previous)[1]
+    goal = _goal_of(sections)
+    if not goal or goal not in (clean(w, limits.goal_chars, limits.redact) for w in _requests(requests, user_text)):
+        return False
+    return not any(_INHERITED_USER_RE.match(line) and line.partition(" user: ")[2][:_SHORT_REPLY] == goal[:_SHORT_REPLY]
+                   for line in sections.get(LOG_HEADING, "").splitlines())
+
+
 def older_turns_used(turns: Sequence[Any], older_turns: Any, previous: Optional[str]) -> int:
     """How many leading ``turns`` ``project`` takes as older than ``previous``: ``older_turns`` when the
     first that many can be projected on their own and ``previous`` is a projection of this module,
@@ -2793,9 +2837,7 @@ def project(
     if older:
         lead = _project_turns(turns[:older], predicate, limits, 0, user_text)
     proj = _project_turns(turns[older:] if older else turns, predicate, limits, older, user_text)
-    said = [w for m in head_requests if isinstance(m, Mapping)
-            for raw in [_split_row(m)[0]]
-            for w in [_own_words(raw, user_text)[0]] if w.strip()]
+    said = _requests(head_requests, user_text)
     if previous and previous.strip():
         _merge_previous(previous, proj, limits, budget, lead)
         goals = [proj.goal]

@@ -176,7 +176,9 @@ One case needs help from the engine. Hermes protects the first messages of a ses
 2. At the very next compaction of the same engine object, it looks at the rows between the start of the window and the one summary in it. If they are the remembered rows, none carries Hermes's tail marker (`_compaction_tail`), and the first is a real user turn with text, they are older than the summary.
 3. The count is used once, and only for the turns that scan returned. `_generate_summary` called with other turns, or without a scan, gets 0.
 
-The projector then projects those turns on their own and merges them in front of the previous summary: their log lines, files and commands first, and the Goal from their first request. A failure among them that the previous summary's lists show as retried with success goes to Errors & Fixes as `→ fixed later (message id not kept)`; any other stays in Blocked. If a check fails, nothing is moved. That is the case after a restart (the memory lives in the engine object), in a session that already had its second compaction, and on a Hermes without `_scan_window_handoffs`. A delegated child agent's first turn is pinned by Hermes and is never in the window.
+The projector then projects those turns on their own and merges them in front of the previous summary: their log lines, files and commands first, and the Goal from their first request. A failure among them that the previous summary's lists show as retried with success goes to Errors & Fixes as `→ fixed later (message id not kept)`; any other stays in Blocked. If a check fails, nothing is moved. That is the case in a session that already had its second compaction, and on a Hermes without `_scan_window_handoffs`.
+
+After a restart the memory is gone, because it lives in the engine object. The previous summary then has to say it itself (`vcc/projector.py:is_unlogged_head`): the first summary names the request of the protected messages as the Goal and has no log line of it, and every later one has the line. A row that is newer than the summary, by Hermes's own times, also stops it. On 814 random sessions, each compacted four times, the restarted engine recognised the first messages in 626 of 728 cases and never took later rows for them; the summary was then the same as the one of an engine that had kept running. It does not recognise them in a session that opens with a bare greeting or that repeats its first request word for word. A delegated child agent's first turn is pinned by Hermes and is never in the window.
 
 If finding the rows raises (an unexpected shape of Hermes's scan, say), nothing is moved either, and the compaction goes on. The engine logs one warning per process, and the status field `vcc_older_turns` reads `error (<the exception>)` from then on in that process. Otherwise the field holds the number of turns the last projection placed in front of the previous summary: what the projector used.
 
@@ -382,7 +384,7 @@ These sections come from Hermes, and the stock path adds them too. (The anchor i
 
 ### No reasoning of its own
 
-The stock template asks for Key Decisions, Constraints & Preferences, Active State and Critical Context. vcc writes none of them: sections that need judgement are left out, not guessed. A reason survives only where the assistant wrote it down. When an assistant text is too long to keep whole, sentences that give a reason ("because", "instead of", "the cause was", "next step") are kept before its other middle parts (`vcc/projector.py:excerpt_reasons`; English words only). A text next to a tool call keeps up to 400 chars, a reply that ended a turn up to 800.
+The stock template asks for Key Decisions, Constraints & Preferences, Active State and Critical Context. vcc writes none of them: sections that need judgement are left out, not guessed. A reason survives only where the assistant wrote it down. When an assistant text is too long to keep whole, sentences that give a reason ("because", "instead of", "the cause was", "next step") are kept before its other middle parts (`vcc/projector.py:excerpt_reasons`). It knows such words in English, German, French, Spanish, Portuguese, Italian and Russian; in another language a long text is cut to its beginning and end. A text next to a tool call keeps up to 400 chars, a reply that ended a turn up to 800.
 
 ### "Failed" and "fixed" are rules
 
@@ -468,14 +470,14 @@ Under about 3,200 chars, half of the engine's default minimum of 6,000, the task
 
 ### Topics
 
-`/compress <topic>` keeps lines that contain one of the topic's first 12 words of four or more letters, in the new part of the log and in the inherited one. A topic of common words matches most of the log and then helps little (`docs/BACKLOG.md` item 17). Hermes's own automatic hint, built from your last messages, is recognised and not used as a topic.
+`/compress <topic>` keeps lines that contain one of the topic's first 12 words of four or more letters, in the new part of the log and in the inherited one. The word that is in the fewest lines counts first, and the next ones only while no more than a sixth of all lines match (`vcc/projector.py:_on_topic`): with "the websocket file tests", "file" and "tests" would else prefer nearly every line. On 35 real sessions, with one rare word among common ones in the topic and a limit of 12,000 chars, 53% of the lines with the rare word were kept, 39% before; with two rare words 46%, 34% before; with a word that 5 to 15% of the lines have, 12%, 11% before. Hermes's own automatic hint, built from your last messages, is recognised and not used as a topic.
 
 ### Several compactions
 
 Each summary is read back and merged into the next one, so what the rules above leave out of one summary is not in the next either. It stays in the session database.
 
 - **The goal** is the session's first request that is not just a greeting, and a note after it says when later requests exist. At the first compaction Hermes keeps the first messages out of the summary; the engine tells the projector about them, so the goal and the task are right even when they stand above it.
-- **The second compaction** brings those first messages into the summary, older than everything in the previous one. The engine puts them in front when it saw the first compaction itself. After a restart in between, they are logged after the inherited lines (`docs/BACKLOG.md` item 20).
+- **The second compaction** brings those first messages into the summary, older than everything in the previous one. The engine puts them in front, also after a restart in between, with two exceptions: a session that opens with a bare greeting, and one that repeats its first request word for word. There a restart leaves them behind the inherited lines.
 - **A restated request.** Hermes repeats an unfinished request behind each summary. The copy is left out of the log while the original is there.
 - **A stock summary** (from before you enabled vcc, or from a hosted model) is kept in a section of its own, up to a quarter of the limit when room is short: whole sections, the active state, blockers, decisions and constraints first, and the ones left out are named.
 
@@ -494,7 +496,7 @@ Each summary is read back and merged into the next one, so what the rules above 
 
 ### Unit and integration tests
 
-`pytest -q` runs 994 tests (`tests/`). None of them needs a model, a network or private data, and `HERMES_HOME` is a temporary folder that is removed at the end (`tests/conftest.py`).
+`pytest -q` runs 1010 tests (`tests/`). None of them needs a model, a network or private data, and `HERMES_HOME` is a temporary folder that is removed at the end (`tests/conftest.py`).
 
 - **The projector** (`test_projector.py`, `test_reading.py`) needs nothing but Python. `test_reading.py` has a test for each thing 0.6.0 and 0.6.1 read or say differently. Several tests generate sessions: chains of compactions compared with one projection of the same session, 500 sessions with one command run in front and in the background in random order (no failure may be hidden), hostile text in every place a transcript can carry it, and the size limit at every budget. `test_bench.py` builds 6,000 user rows from known requests, notes and notices and checks that the projector and the checker each find those parts.
 - **The engine** (`test_engine.py`, `test_payload.py`) needs a Hermes checkout (`HERMES_AGENT_DIR`) and is skipped without one. It runs full `compress()` passes on Hermes's own code, with a function in place of the summary model that fails the test when it is called. It loads the plugin through Hermes's loader, types `/vcc` through the command dispatchers of the gateway, the Webapp and the TUI, and drives Hermes's own prune and idle routes with each option off and on. The results of background commands are built with Hermes's own process registry, so a change of their form in a Hermes update fails a test.
@@ -540,7 +542,7 @@ What a second and later compaction says. No model and no private data; everythin
 - **After an upgrade** (`--before <older checkout>`): the older version writes the summary of the first two thirds of a session and both versions merge the last third into it. With 0.5.0 as the older one, at 8,000, 13,104 and 19,660 chars, 0.6.0 states 111, 145 and 160 files (0.5.0: 26, 64, 105) and 35, 55 and 60 commands (5, 5, 28), with the same 58 of 58 user lines.
 - **Through the engine**: the real `compress()`, four times in a row, on a throwaway home. Every message carries a number in its text, so the order of the log is read from the text and not from row ids, which Hermes issues again. No line of a newer row stands in front of an older one, no request is repeated, and the goal is the first request, also when each compaction is done by a new engine. (0.5.0: 6 repeated request lines, and 3 wrong goals after a restart.)
 
-The script exits with an error when one of these does not hold. A new engine did not see which rows were the protected head, so in that run they can be logged behind the summary (`docs/BACKLOG.md` item 20).
+The script exits with an error when one of these does not hold.
 
 ### The size limit (`bench/fit.py`)
 

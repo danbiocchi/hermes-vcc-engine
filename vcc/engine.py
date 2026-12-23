@@ -115,7 +115,8 @@ def _typed_focus(focus_topic: Optional[str]) -> Optional[str]:
 # Row ids cannot tell the two apart: Hermes's session database gives every row a compaction keeps a
 # new, higher id. So the engine goes by what it saw itself: the head rows of a transcript that had
 # no summary in it yet (_vcc_first_head), found again in front of the one summary at the very next
-# compaction. After a restart that memory is gone and the order stays as it was before this.
+# compaction. After a restart that memory is gone, and the summary itself has to say it: only the
+# first one names the head's request as the Goal without a log line of it (is_unlogged_head).
 _TAIL_MARKER = "_compaction_tail"  # Hermes sets it on every row it carries in the tail
 _SCAN_ARGS = ("messages", "compress_start", "compress_end", "turns_to_summarize")
 _OLDER_ROWS: dict[str, Any] = {"warned": False, "error": ""}  # the first failure of that step in this process
@@ -711,11 +712,13 @@ class VccEngine(ContextCompressor):
             head = messages[first:start]
             self._vcc_first_head = (count, [_row_print(m) for m in head]) if head else None
             return None
-        remembered = getattr(self, "_vcc_first_head", None)
-        if remembered is None or len(indices) != 1:
+        if len(indices) != 1:
             return None
-        seen_at, prints = remembered
+        remembered = getattr(self, "_vcc_first_head", None)
         (summary_idx,) = indices
+        if remembered is None:
+            return self._vcc_find_unseen_head(messages, start, summary_idx, turns)
+        seen_at, prints = remembered
         if count != seen_at + 1 or type(summary_idx) is not int or not start <= summary_idx < len(messages):
             return None  # only the compaction right after the one that saw the head
         lead = messages[start:summary_idx][:len(prints)]
@@ -725,11 +728,36 @@ class VccEngine(ContextCompressor):
             return None  # a row Hermes carried in the tail is newer than the summary
         if [_row_print(m) for m in lead] != prints:
             return None
+        return list(lead) if self._vcc_opens_with_a_request(lead) else None
+
+    def _vcc_opens_with_a_request(self, lead: list[Any]) -> bool:
+        """The head has to open with a real user turn: the session's first request."""
         opener = lead[0]
-        if not (opener.get("role") == "user" and self._vcc_is_real_user(opener)
-                and projector.content_text(opener.get("content")).strip()):
-            return None  # the head has to open with a real user turn: the session's first request
-        return list(lead)
+        return bool(opener.get("role") == "user" and self._vcc_is_real_user(opener)
+                    and projector.content_text(opener.get("content")).strip())
+
+    def _vcc_find_unseen_head(self, messages: list[Any], start: int, summary_idx: int, turns: list[Any]) -> Optional[list[Any]]:
+        """The same rows for an engine that did not see the first compaction, which a restart leaves behind.
+
+        They are all the rows in front of the summary, if the summary says so itself: behind a head with a
+        user turn, Hermes puts the summary in front of every tail row or into the first one."""
+        if type(summary_idx) is not int or not start < summary_idx < len(messages):
+            return None
+        lead, row = messages[start:summary_idx], messages[summary_idx]
+        if turns[:len(lead)] != lead or any(not isinstance(m, Mapping) or m.get(_TAIL_MARKER) for m in lead):
+            return None
+        if not self._vcc_opens_with_a_request(lead):
+            return None
+        # Hermes stamps a summary with the time of the newest row in it. An older Hermes stamps it with the
+        # time of the compaction, and then this says nothing.
+        times = [m.get("timestamp") for m in (*lead, row)]
+        if all(type(t) in (int, float) for t in times) and max(times[:-1]) > times[-1]:
+            return None
+        import agent.context_compressor as cc
+
+        limits = projector.Limits(redact=_stable_redactor(cc._redact_compaction_text))
+        requests = self._vcc_find_head_requests({"messages": lead, "compress_start": len(lead)})
+        return list(lead) if projector.is_unlogged_head(requests, self._previous_summary, limits, _user_text) else None
 
     # ------------------------------------------------------------------ rows around the window
 
