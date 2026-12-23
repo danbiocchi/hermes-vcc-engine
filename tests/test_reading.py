@@ -1031,6 +1031,18 @@ def test_a_long_reply_keeps_the_sentences_that_give_reasons():
     "Ficamos com SQLite em vez de Postgres neste servidor pequeno.",
     "Teniamo SQLite perché sul server non è installato Postgres.",
     "Оставляем SQLite, потому что на сервере нет Postgres.",
+    "Wir nehmen SQLite statt Postgres auf diesem kleinen Server.",
+    "Der erste Versuch mit dem Cache hat nicht funktioniert.",
+    "Le déploiement a échoué à cause du certificat expiré.",
+    "La première version n'a pas fonctionné sur le serveur.",
+    "Usamos SQLite en lugar del servidor Postgres de antes.",
+    "El primer intento con la caché no funcionó en el servidor.",
+    "Ficamos com SQLite em vez do servidor Postgres antigo.",
+    "A primeira tentativa com o cache não funcionou no servidor.",
+    "Usiamo SQLite invece del server Postgres di prima.",
+    "Usiamo SQLite invece dell'istanza Postgres di prima.",
+    "La prima versione non ha funzionato sul server di prova.",
+    "Первая версия кэша не работала на тестовом сервере.",
 ])
 def test_reasons_are_found_in_other_languages_too(sentence):
     around = "Lorem ipsum dolor sit amet, consectetur adipiscing elit sed do. "
@@ -1072,13 +1084,31 @@ def test_the_common_words_of_a_topic_do_not_drown_its_rare_one():
         turns += terminal_turn(f"c{i}", f"cat notes/file{i}.txt", f"{words} of the file and its tests " + "x" * 80)
     kept = [line for line in log(project(turns, budget_chars=6000, focus="the websocket file tests")) if "websocket" in line]
     assert len(kept) == 6
-    # Alone the common words are all there is to go by: the rarest of them still counts.
-    assert p._on_topic(["the file a", "the file b", "a test file"], ("file", "test")) == {2}
-    assert p._on_topic(["the file a", "the file b"], ("file",)) == {0, 1}
-    assert p._on_topic(["one", "two"], ("file",)) == p._on_topic(["one"], ()) == set()
-    # Two rare words both count.
-    texts = ["parser"] + ["docker"] + ["plain file"] * 20
-    assert p._on_topic(texts, ("file", "docker", "parser")) == {0, 1}
+    # Every line of the topic stays one: the words only decide which goes first when room is short.
+    assert p._topic_ranks(["the file a", "the file b", "a test file"], ("file", "test")) == {2: 0, 0: 1, 1: 1}
+    assert p._topic_ranks(["the file a", "the file b"], ("file",)) == {0: 0, 1: 0}
+    assert p._topic_ranks(["one", "two"], ("file",)) == p._topic_ranks(["one"], ()) == {}
+
+
+def test_a_filler_word_that_is_rarer_than_the_subject_drops_no_line_of_the_subject():
+    """A filler word that is in one line only must not take the topic away from the lines of its subject."""
+    turns = [user("go"), assistant("Thinking about the layout first.")]
+    for i in range(60):
+        turns += terminal_turn(f"c{i}", f"cat notes/{i}.txt", (f"websocket frame {i} " if i % 3 == 0 else f"part {i} ") + "x" * 60)
+
+    def kept(focus):
+        return [line for line in log(project(turns, budget_chars=7000, focus=focus)) if "websocket" in line]
+
+    assert len(kept("what about websocket")) >= len(kept("websocket")) - 1 > 10
+    assert len(kept("websocket")) > len(kept(None))
+
+
+def test_an_open_failure_is_not_trimmed_for_a_topic():
+    turns = [user("go"), *terminal_turn("bad", "make release", "linker error", 2)]
+    for i in range(80):
+        turns += terminal_turn(f"c{i}", f"cat notes/{i}.txt", f"websocket frame {i} " + "x" * 80)
+    for focus in ("websocket", "the websocket notes frame"):
+        assert "`make release` — ERROR exit 2: linker error" in project(turns, budget_chars=4000, focus=focus)
 
 
 def test_a_topic_given_with_compress_reaches_the_lines_of_earlier_summaries():

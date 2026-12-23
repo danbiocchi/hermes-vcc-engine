@@ -146,7 +146,7 @@ The full list, including the private Hermes internals the engine relies on, is i
 - "Failed" means a non-zero exit code, an error or `success: false` in the tool's result, a call that timed out or was refused, or an exit 0 that Hermes itself marks as masked by a pipe. A grep with no match or a diff that found a difference is not a failure.
 - A command started in the background reads `started in the background (proc_…)` until a process result or Hermes's completion notice says how it ended. If neither ever reaches the chat, it stays that way.
 - The summary has a size limit. When everything fits, it lists up to 40 files, 25 commands, 12 fixes and 20 error names. When it doesn't, requests, open failures, files and commands each get a share, newest first; list entries are left out whole and counted, and requests and failed results may be shortened ([section 6](docs/HOW-IT-WORKS.md#6-what-it-gives-up)). Anything left out is still in Hermes's database.
-- A topic typed with `/compress <topic>` keeps the lines that match it longer. Its rarest words count first; a topic made only of common words helps little.
+- A topic typed with `/compress <topic>` keeps the lines that match it longer, those of its rarest word first. A topic made only of common words helps little.
 - The `[#N]` links help only if the agent calls `session_search`.
 - The prompt cache still resets after a compaction, as it does with stock Hermes.
 - A manual `/compress` sent from the Webapp or Desktop for a chat whose agent is loaded in the gateway is summarised by Hermes's stock compressor, with an LLM call, because Hermes hands that path only to engines that are not subclasses of its own compressor (`gateway/session_mutation_compress.py:210-212`, [Hermes issue #147875](https://github.com/NousResearch/hermes-agent/issues/147875), fix proposed in [#172772](https://github.com/NousResearch/hermes-agent/pull/172772)). Automatic compaction, `/compress` typed in a messaging chat (Discord and the like, also when it is opened in the Webapp) and a `/compress` of a chat with no loaded agent use vcc ([BACKLOG item 27](docs/BACKLOG.md)).
@@ -158,7 +158,7 @@ The full list, including the private Hermes internals the engine relies on, is i
 ```bash
 git clone https://github.com/danbiocchi/hermes-vcc-engine && cd hermes-vcc-engine
 uv venv --python 3.14 && uv pip install pytest
-.venv/bin/python -m pytest tests -q          # 1010 tests; CI runs Python 3.11 to 3.14
+.venv/bin/python -m pytest tests -q          # 1037 tests; CI runs Python 3.11 to 3.14
 
 PY=$(ls -d ~/.hermes/tools/python-*/bin/python3 | head -1)
 $PY -I bench/proofs.py --synthetic           # the log and the lists against the stored rows, with planted errors; CPU only

@@ -179,12 +179,15 @@ _REASON_RE = re.compile(
     r"\b(?:because|instead of|rather than|decided|chose|turns out|root cause|next step|remaining|still (?:need|fail|missing)"
     r"|(?:does|did|do|will|can|could)(?:n['\u2019]t| ?not) work|(?:reason|cause|problem) (?:is|was)"
     # German, French, Spanish, Portuguese, Italian, Russian
-    r"|weil|anstatt|stattdessen|entschieden|liegt daran|ursache|nächster? schritt|noch offen|funktionier(?:t|te|en) nicht"
-    r"|parce que?|au lieu d(?:e|u|es)?|plutôt que?|décidé|la cause|prochaine étape|il reste|ne (?:fonctionne|marche) pas"
-    r"|porque|en (?:lugar|vez) de|decidí|decidimos|decidido|la causa|(?:próximo|siguiente) paso|queda por|no funciona"
-    r"|em vez de|ao invés de|decidi|a causa|próximo passo|não funciona"
-    r"|perché|invece di|deciso|prossimo passo|resta da|non funziona"
-    r"|потому что|вместо|решили?|причина|следующий шаг|осталось|не работает)\b", re.IGNORECASE)
+    r"|weil|(?:an)?statt|stattdessen|entschieden|liegt daran|ursache|nächste[rn]? schritt|noch offen"
+    r"|funktionier(?:t|te|en) nicht|nicht funktioniert"
+    r"|parce que?|à cause d(?:e|u|es)?|au lieu d(?:e|u|es)?|plutôt que?|décidé|la cause|prochaine étape|il reste"
+    r"|ne (?:fonctionne|marche) pas|n['\u2019]a pas (?:fonctionné|marché)"
+    r"|porque|en (?:lugar|vez) del?|decidí|decidimos|decidido|la causa|(?:próximo|siguiente) paso|queda por|no funcion(?:a|ó|aba)"
+    r"|(?:em vez|ao invés) d(?:e|o|a|os|as)|decidi|a causa|próximo passo|não funcion(?:a|ou|ava)"
+    r"|perché|invece (?:di|del|dello|della|dei|degli|delle)|invece dell['\u2019]\w+|deciso|prossimo passo|resta da"
+    r"|non (?:funziona(?:va)?|ha funzionato)"
+    r"|потому что|вместо|решили?|причина|следующий шаг|осталось|не работа(?:ет|ют|л|ла|ло|ли))\b", re.IGNORECASE)
 _SENTENCE_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 
 
@@ -257,6 +260,9 @@ def strip_think(text: str) -> str:
     return _THINK_BLOCK_RE.sub(" ", text)
 
 
+_STRIPPED_IMAGE = "[Attached image \u2014 stripped"  # what Hermes puts in an image's place at a compaction
+
+
 def content_text(content: Any) -> str:
     """Text of an OpenAI message ``content`` (str, list of parts, or None)."""
     if content is None:
@@ -271,7 +277,7 @@ def content_text(content: Any) -> str:
             elif type(part) is dict or isinstance(part, Mapping):
                 kind = part.get("type")
                 if kind in ("text", "input_text", "output_text") and isinstance(part.get("text"), str):
-                    parts.append(part["text"])
+                    parts.append("[image]" if part["text"].startswith(_STRIPPED_IMAGE) else part["text"])
                 elif kind in ("image_url", "input_image", "image"):
                     parts.append("[image]")
                 elif kind in ("file", "input_file", "document"):
@@ -1252,6 +1258,7 @@ class _Line:
     text: str
     kind: str  # "user" | "assistant" | "call" | "result" | "note"
     keep: bool = False  # focus match or unresolved error: trimmed last
+    rank: int = 0  # of a focus match: the lines of the topic's rarest word are trimmed after the others
     old: bool = False  # inherited from a previous summary's log (_merge_previous)
     again: bool = False  # Hermes's copy of an unfinished request: listed only when the original is not
 
@@ -1482,18 +1489,17 @@ def _focus_terms(focus: Optional[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(words))[:12]
 
 
-def _on_topic(texts: Sequence[str], terms: Sequence[str]) -> set[int]:
-    """Which of ``texts`` a typed topic is about. The rarest of its words count first, and the others only
-    while no more than a sixth of the texts match: a word that is nearly everywhere ("file", "tests") tells
-    nothing apart, and with everything preferred nothing is."""
+def _topic_ranks(texts: Sequence[str], terms: Sequence[str]) -> dict[int, int]:
+    """Which of ``texts`` a typed topic matches, and how early each comes when room is short: 0 for the word that
+    is in the fewest of them, 1 for the next, and so on. A word that is nearly everywhere ("file", "tests")
+    tells little apart, so its lines come last."""
     lowered = [text.lower() for text in texts] if terms else []
-    found = sorted((hits for term in terms if (hits := {i for i, text in enumerate(lowered) if term in text})), key=len)
-    matched: set[int] = set()
-    for hits in found:
-        if matched and 6 * len(matched | hits) > len(texts):
-            break
-        matched |= hits
-    return matched
+    found = sorted((hits for term in terms if (hits := [i for i, text in enumerate(lowered) if term in text])), key=len)
+    ranks: dict[int, int] = {}
+    for rank, hits in enumerate(found):
+        for i in hits:
+            ranks.setdefault(i, rank)
+    return ranks
 
 
 @dataclass(slots=True)
@@ -2397,8 +2403,9 @@ def _mark_lines(lines: list[_Line], focus: tuple[str, ...]) -> list[_Line]:
         if line.kind == "user" and i and out[i - 1].kind == "assistant" \
                 and len(line.text.partition(" user: ")[2]) <= _SHORT_REPLY:
             out[i - 1].keep = True
-    for i in _on_topic([line.text for line in out], focus):
-        out[i].keep = True
+    for i, rank in _topic_ranks([line.text for line in out], focus).items():
+        if not out[i].keep:
+            out[i].keep, out[i].rank = True, rank
     return out
 
 
@@ -2668,6 +2675,7 @@ def _fill(lines: list[_Line], entries: Mapping[str, list[str]], room: int) -> tu
             rows["plain"].append(i)
         if name != "plain":
             rows.setdefault(name, []).append(i)
+    rows.get("failed", []).sort(key=lambda i: lines[i].rank)  # stable: each rank stays newest first
     blocked = entries[BLOCKED_HEADING]
     shown: dict[int, str] = {}
     printed = dict.fromkeys(_FILL_LISTS.values(), 0)
@@ -2751,21 +2759,50 @@ def _requests(rows: Iterable[Any], user_text: Optional[Callable[[str], str]]) ->
             for w in [_own_words(raw, user_text)[0]] if w.strip()]
 
 
+def is_restated(row: Any) -> bool:
+    """Whether a user row is Hermes's copy of a request that was not finished at the last compaction."""
+    return isinstance(row, Mapping) and row.get("role") == "user" and _own_words(content_text(row.get("content")), None)[1]
+
+
+def _without_images(text: str) -> str:
+    """Hermes's copy of a request has its words only."""
+    return " ".join(text.replace("[image]", " ").split())
+
+
+def _may_be_one_text(a: str, b: str) -> bool:
+    """Whether two lines can be cuts of one text. Of a line that was cut, what stands before the cut has to agree."""
+    heads = [text.partition(_CUT)[0] for text in (a, b)]
+    if heads == [a, b]:
+        return a == b
+    shared = min(map(len, heads))
+    return heads[0][:shared] == heads[1][:shared]
+
+
+def log_is_whole(previous: Optional[str]) -> bool:
+    """Whether ``previous`` left no line out of its log, so that a line it does not have was never there."""
+    lines = split_sections(previous or "")[1].get(LOG_HEADING, "").splitlines()
+    return bool(lines) and not any(_OMITTED_NOTE_RE.fullmatch(line.strip()) for line in lines)
+
+
 def is_unlogged_head(requests: Sequence[Any], previous: Optional[str], limits: Limits = Limits(),
                      user_text: Optional[Callable[[str], str]] = None) -> bool:
-    """Whether the rows that hold ``requests``, all in front of ``previous`` in the context, are older than
-    everything ``previous`` says.
+    """Whether one of ``requests`` is the Goal of ``previous`` and is not in its log, or all are greetings, which
+    are no Goal, and none is in the log.
 
-    Hermes keeps the first messages of a session out of the first summary. That summary names their request
-    as the Goal and has no log line of it. Every later summary has the line."""
+    Hermes keeps the first messages of a session out of the first summary, so that is how the first summary
+    looks. A later one has the line, unless a small size limit dropped it."""
     if not _is_own_summary(previous):
         return False
     sections = split_sections(previous)[1]
-    goal = _goal_of(sections)
-    if not goal or goal not in (clean(w, limits.goal_chars, limits.redact) for w in _requests(requests, user_text)):
+    goal = _without_images(_goal_of(sections))
+    asked = [_without_images(clean(w, limits.goal_chars, limits.redact)) for w in _requests(requests, user_text)]
+    if goal and any(_may_be_one_text(goal, words) for words in asked):
+        asked = [goal]
+    elif not asked or not all(map(_GREETING_RE.fullmatch, asked)):
         return False
-    return not any(_INHERITED_USER_RE.match(line) and line.partition(" user: ")[2][:_SHORT_REPLY] == goal[:_SHORT_REPLY]
-                   for line in sections.get(LOG_HEADING, "").splitlines())
+    logged = [_without_images(line.partition(" user: ")[2]) for line in sections.get(LOG_HEADING, "").splitlines()
+              if _INHERITED_USER_RE.match(line)]
+    return not any(_may_be_one_text(line, words) for line in logged for words in asked)
 
 
 def older_turns_used(turns: Sequence[Any], older_turns: Any, previous: Optional[str]) -> int:

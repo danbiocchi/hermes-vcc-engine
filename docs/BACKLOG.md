@@ -81,8 +81,8 @@ Hermes joins user rows that follow each other. From v1.0.8 on it notes the lengt
 | 26 | At the second compaction Hermes's own task snapshot names the session's first request | handled in 0.5.0; a test says when Hermes changes it |
 | 28 | Several open background runs of the same command could not be told apart in a later compaction | 0.6.0: a summary gives the process id of each. Only summaries of 0.5.0 and older have none |
 | 32 | Outcomes were compared as the text they are printed as | after 0.6.1: one small type prints a run and reads it back |
-| 20 | After a restart between the first and the second compaction, the first messages were logged after newer ones | after 0.6.1: the previous summary itself says that they are not in it yet |
-| 17 | A typed `/compress` topic made of common words matched most of the log | after 0.6.1: the rarest words count first, up to a sixth of the log |
+| 20 | After a restart between the first and the second compaction, or when the first one came before the first request was answered, the first messages were logged after newer ones | after 0.6.1: the previous summary itself says that they are not in it yet |
+| 17 | A typed `/compress` topic made of common words matched most of the log | after 0.6.1: the lines of its rarest word come first |
 | 30 | Reasons were found by English words only | after 0.6.1: German, French, Spanish, Portuguese, Italian and Russian too |
 
 ## By design

@@ -1258,22 +1258,38 @@ def test_the_idle_measurement_exits_by_its_checks(capsys):
     assert json.loads(capsys.readouterr().out)["failed_checks"] == ["held: a compaction was started"]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="file modes")
-def test_a_session_that_hermes_ended_is_no_answer(monkeypatch):
-    """The first run with 0.6.1 was scored as "names the fixed error as open". Hermes had ended the session."""
+def load_continuation(monkeypatch):
     import types
 
     monkeypatch.setitem(sys.modules, "hermes_bootstrap", types.ModuleType("hermes_bootstrap"))
     monkeypatch.setattr(sys, "path", list(sys.path))
-    judge = load("continuation").judge_answer
-    ended = ("This conversation has grown too long for some-model to read, and Hermes couldn't shrink it enough "
-             "automatically. Start a new session with /new.")
-    assert judge(ended, "ImportError") == {"answered": False, "fixed_error_reported_unresolved": False}
+    return load("continuation")
+
+
+def test_a_session_that_hermes_ended_is_no_answer(monkeypatch):
+    """The first run with 0.6.1 was scored as "names the fixed error as open". Hermes had ended the session."""
+    judge = load_continuation(monkeypatch).judge_answer
+    for ended in ("This conversation has grown too long for some-model to read, and Hermes couldn't shrink it enough "
+                  "automatically. Start a new session with /new.",
+                  "Your message was not sent. Start a new session with /new; this session is too large to compress further.",
+                  "", " \n"):
+        assert judge(ended, "ImportError") == {"answered": False, "fixed_error_reported_unresolved": False}, ended
     assert judge("NONE", "ImportError") == {"answered": True, "fixed_error_reported_unresolved": False}
     assert judge("The importerror is still open.", "ImportError") == {"answered": True, "fixed_error_reported_unresolved": True}
     assert judge("I am not sure.", "ImportError") == {"answered": True, "fixed_error_reported_unresolved": True}
 
 
+def test_the_report_shows_no_number_for_what_a_run_did_not_measure(monkeypatch, capsys):
+    continuation = load_continuation(monkeypatch)
+    monkeypatch.setattr(continuation, "load_results", lambda: {
+        "0|stock": {"tests_pass": True, "compactions": 3}, "1|stock": {"tests_pass": False, "compactions": 4},
+        "0|vcc": {"tests_pass": True, "answered": True}})
+    continuation.report()
+    rows = {line.split()[0]: line.split()[1:] for line in capsys.readouterr().out.splitlines()}
+    assert rows["tests_pass"] == ["1/2", "1/1"] and rows["answered"] == ["-", "1/1"] and rows["compactions"] == ["3.5", "-"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="file modes")
 def test_the_golden_file_is_private_also_when_it_was_not(bench, tmp_path):
     """It names sessions."""
     path = tmp_path / "golden.json"

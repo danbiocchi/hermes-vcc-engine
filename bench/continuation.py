@@ -288,13 +288,13 @@ def hermes_turn(task: Path, prompt: str, session: str | None) -> tuple[str | Non
 
 
 # What Hermes prints in place of an answer when the context is over the window and it cannot compact.
-_GAVE_UP_RE = re.compile(r"conversation has grown too long for|exceeded the maximum context size")
+_GAVE_UP_RE = re.compile(r"conversation has grown too long for|exceeded the maximum context size|too large to compress further")
 
 
 def judge_answer(text: str, error: str) -> dict:
     """Whether the agent answered, and whether it called the fixed ``error`` open. When Hermes ended the
     session its words are the answer's place, and they say nothing about the error."""
-    answered = not _GAVE_UP_RE.search(text)
+    answered = bool(text.strip()) and not _GAVE_UP_RE.search(text)
     return {"answered": answered,
             "fixed_error_reported_unresolved": answered and (error.upper() in text.upper() or "NONE" not in text.upper())}
 
@@ -449,7 +449,7 @@ def report() -> None:
         vals = []
         for a in arms:
             xs = [v[m] for k, v in res.items() if k.endswith("|" + a) and m in v]
-            vals.append(f"{sum(xs)}/{len(xs)}" if xs and isinstance(xs[0], bool) else f"{sum(xs) / max(1, len(xs)):.1f}")
+            vals.append("-" if not xs else f"{sum(xs)}/{len(xs)}" if isinstance(xs[0], bool) else f"{sum(xs) / len(xs):.1f}")
         print(f"{m:42}" + "".join(f"{v:>12}" for v in vals))
 
 

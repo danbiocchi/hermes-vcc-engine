@@ -6,6 +6,7 @@ import inspect
 import json
 import os
 import re
+import sys
 import time
 
 import pytest
@@ -2358,6 +2359,171 @@ def test_a_restarted_engine_moves_nothing_without_proof(monkeypatch, no_llm):
     assert noted(times(10.0, 11.0, 12.0, 20.0)) and noted(times(10, 11, 12, 12))
     assert noted(times(10.0, 11.0, 21.0, 20.0)) is None  # a row that is newer than the newest one in the summary
     assert noted(times(10.0, None, 21.0, 20.0)) and noted(times(True, True, True, False))  # no times to go by
+
+
+def stored(rows, first_time=1000.0):
+    """``rows`` as Hermes's store hands them over: with a message_uid and the time each was written."""
+    for i, row in enumerate(rows):
+        row.setdefault("message_uid", f"{int(first_time)}-{i}")
+        row.setdefault("timestamp", first_time + i)
+    return rows
+
+
+def restarted(messages):
+    rows = copy.deepcopy(messages)
+    for row in rows:
+        row.pop("_compaction_tail", None)
+    return rows
+
+
+def in_the_middle_of_the_first_turn(eng, first="Make the tests pass.", repeat=6):
+    """A first compaction that comes before the first request is answered."""
+    rows = [user(first), *terminal_turn("a", "pytest -q", "E assert 1 == 2", 1), *terminal_turn("b", "sed -i s/1/2/ a.py", ""),
+            *terminal_turn("c", "pytest -q", "12 passed")]
+    for i in range(repeat):
+        rows += terminal_turn(f"m{i}", f"make {i}", "ok")
+    out = eng.compress(session(stored(rows)), force=True)
+    more = [m for i in range(repeat, 2 * repeat) for m in terminal_turn(f"m{i}", f"make {i}", "ok")]
+    return out + stored([*more, assistant("All done.")], 2000.0)
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["running", "restarted"])
+def test_the_head_is_older_also_when_hermes_moved_the_summary_in_front_of_it(monkeypatch, no_llm, restart):
+    """Hermes takes an unanswered first request out of the head, puts a copy behind the summary and moves
+    that row to the front. The head's calls then stand behind the summary: a failure that was fixed later
+    went to Blocked, and the log said "succeeded, then failed"."""
+    eng = chain_engine(protect_last_n=2)
+    eng.tail_token_budget = 50
+    messages = in_the_middle_of_the_first_turn(eng)
+    if not any(m.get("_absorbed_message_uids") or eng._is_context_summary_message(m) for m in messages[1:2]):
+        pytest.skip("this Hermes leaves the request in the head")
+    if restart:
+        if messages[1].get("timestamp") is None or messages[1]["timestamp"] > 1999:
+            pytest.skip("this Hermes stamps a summary with the time of the compaction")
+        messages, eng = restarted(messages), chain_engine(protect_last_n=2)
+        eng.tail_token_budget = 50
+    body = summary_of(eng, eng.compress(messages, force=True))
+    assert eng.get_status()["vcc_older_turns"] == 3
+    sections = sys.modules["engine"].projector.split_sections(body)[1]
+    assert "pytest" not in sections.get("## Blocked", "")
+    assert "`pytest -q` — failed (exit 1), then succeeded (exit 0)" in sections["## Commands Run"]
+
+
+def test_micro_compaction_makes_a_new_engine_trust_no_row_in_front(monkeypatch, no_llm):
+    """It leaves the user's newer turns in front of its own summary, where the head stands after a normal one."""
+    chain = load_chain()
+    numbered = chain._Session()
+    messages = restarted(chain_engine().compress(session(numbered.segment(True, first=True)), force=True) + numbered.segment(True))
+    end = len(messages) - 4
+
+    def noted(micro, rows=messages, **kwargs):
+        eng = chain_engine(**kwargs)
+        eng._micro_compact_enabled = micro
+        eng._scan_window_handoffs(rows, 1, end, rows[1:end])
+        return eng._vcc_older_rows
+
+    assert noted(False) == messages[1:4] and noted(True) is None
+    assert noted(False, protect_first_n=1) is None  # more rows than Hermes protects: something else put them there
+
+
+def test_a_log_that_left_lines_out_proves_nothing_for_a_restated_request(monkeypatch, no_llm):
+    """With a small size limit a later summary can have dropped the line of the request. The copy Hermes
+    restates behind the summary then looks like one that was never logged."""
+    projector = sys.modules["engine"].projector
+    eng = chain_engine(protect_first_n=1, protect_last_n=2)
+    eng.tail_token_budget = 50
+    messages = restarted(in_the_middle_of_the_first_turn(eng))
+    if not eng._is_context_summary_message(messages[1]):
+        pytest.skip("this Hermes leaves the request in the head")
+    end = len(messages) - 4
+
+    def noted(change=lambda text: text):
+        rows, fresh = copy.deepcopy(messages), chain_engine(protect_first_n=1, protect_last_n=2)
+        rows[1]["content"] = change(rows[1]["content"])
+        fresh._scan_window_handoffs(rows, 1, end, rows[1:end])
+        return fresh._vcc_older_rows
+
+    (copied,) = noted()
+    assert "Make the tests pass." in copied["content"]
+    note = "… 3 older log line(s) omitted; use session_search to read them."
+    first = next(line for line in messages[1]["content"].splitlines() if line.startswith("[#"))
+    assert projector.log_is_whole(messages[1]["content"]) and not projector.log_is_whole("")
+    assert noted(lambda text: text.replace(first, f"{note}\n{first}", 1)) is None
+
+
+def test_another_session_on_the_same_engine_does_not_get_the_head_of_the_last_one(monkeypatch, no_llm):
+    chain = load_chain()
+    eng = chain_engine()
+    eng.compress(session(chain._Session().segment(True, first=True)), force=True)
+    assert eng._vcc_first_head is not None
+    eng.on_session_reset()
+    assert eng._vcc_first_head is None
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["running", "restarted"])
+def test_a_first_request_with_an_image_is_found_again(monkeypatch, no_llm, restart):
+    """Hermes puts a note in the image's place when a newer message has one, so the row reads differently."""
+    chain = load_chain()
+    numbered = chain._Session()
+    rows = numbered.segment(True, first=True)
+    for row in (rows[0], [m for m in rows if m["role"] == "user"][-1]):
+        row["content"] = [{"type": "text", "text": row["content"]},
+                          {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+    eng = chain_engine()
+    messages = eng.compress(session(rows), force=True) + numbered.segment(True)
+    assert "stripped" in json.dumps(messages[1]["content"])
+    if restart:
+        messages, eng = restarted(messages), chain_engine()
+    eng.compress(messages, force=True)
+    assert eng.get_status()["vcc_older_turns"] == 3
+
+
+@pytest.mark.parametrize("opener", ["hi", "Hello!"])
+def test_a_greeting_in_the_head_is_found_after_a_restart(monkeypatch, no_llm, opener):
+    """A greeting is not the Goal, so the summary cannot name it. It is still not in the log."""
+    chain = load_chain()
+    numbered = chain._Session()
+    rows = numbered.segment(True, first=True)
+    rows[0]["content"] = opener
+    messages = restarted(chain_engine().compress(session(rows), force=True) + numbered.segment(True))
+    eng = chain_engine()
+    eng.compress(messages, force=True)
+    assert eng.get_status()["vcc_older_turns"] == 3
+
+
+def test_a_request_is_told_from_another_one_with_the_same_start():
+    import projector as p
+
+    start = "In /srv/shop/backend/app/services/orders/pricing/rules.py, please "
+    assert len(start) > 60
+    assert p._may_be_one_text(start + "rename total", start + "rename total")
+    assert not p._may_be_one_text(start + "rename total", start + "add a docstring")
+    # Of a text that was cut, what stands before the cut has to agree.
+    cut = p.clean("Rewrite the importer. " * 60, 200)
+    assert p._may_be_one_text(cut, p.clean("Rewrite the importer. " * 60, 400))
+    assert not p._may_be_one_text(cut, p.clean("Rewrite the exporter. " * 60, 400))
+
+
+@pytest.mark.parametrize("text", ["", " Next part."], ids=["no text", "with text"])
+def test_the_result_of_a_call_beside_the_summary_is_not_lost_at_the_end_of_the_window(monkeypatch, no_llm, text):
+    """The summary was merged into a row with a tool call, and the next window ends at that row. Hermes
+    drops the result from the tail, because its call is gone, and nothing told of it."""
+    chain = load_chain()
+    numbered = chain._Session()
+    eng = chain_engine()
+    messages = eng.compress(session(numbered.segment(True, first=True)), force=True)
+    (at,) = [i for i, m in enumerate(messages) if eng._is_context_summary_message(m)]
+    call, result = terminal_turn("late", "make deploy", "no route to host", 1)
+    carrier = {**call, "content": f"{text}\n\n{messages[at]['content']}" if text else messages[at]["content"]}
+    rows = [*messages[:at], carrier, result, assistant("All done.")]
+    given = {"messages": rows, "compress_start": 1, "compress_end": at}
+    found = eng._vcc_find_lost_calls(type("Scan", (), {"summary_indices": {at}})(), given)
+    assert found is not None and found[2] == [result]
+    engine_mod = sys.modules["engine"]
+    assert engine_mod._with_lost_calls([user("x")], found)[-1] == result
+    given["compress_end"] = at + 2  # the result is in the window, where Hermes hands it over itself
+    found = eng._vcc_find_lost_calls(type("Scan", (), {"summary_indices": {at}})(), given)
+    assert found is None or found[2] == []
 
 
 def test_rows_in_front_of_the_summary_are_not_trusted_without_proof(monkeypatch, no_llm):

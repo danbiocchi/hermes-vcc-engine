@@ -115,8 +115,11 @@ def _typed_focus(focus_topic: Optional[str]) -> Optional[str]:
 # Row ids cannot tell the two apart: Hermes's session database gives every row a compaction keeps a
 # new, higher id. So the engine goes by what it saw itself: the head rows of a transcript that had
 # no summary in it yet (_vcc_first_head), found again in front of the one summary at the very next
-# compaction. After a restart that memory is gone, and the summary itself has to say it: only the
-# first one names the head's request as the Goal without a log line of it (is_unlogged_head).
+# compaction. After a restart that memory is gone, and the summary itself has to say it: the first one
+# names the head's request as the Goal without a log line of it (is_unlogged_head).
+# When the first compaction comes before the head's request is answered, Hermes takes the request out of
+# the head and puts a copy behind the summary, in the same row. With nothing else in front of the head's
+# tool calls, it then moves that row to the front: the rest of the head stands behind the summary.
 _TAIL_MARKER = "_compaction_tail"  # Hermes sets it on every row it carries in the tail
 _SCAN_ARGS = ("messages", "compress_start", "compress_end", "turns_to_summarize")
 _OLDER_ROWS: dict[str, Any] = {"warned": False, "error": ""}  # the first failure of that step in this process
@@ -666,6 +669,11 @@ class VccEngine(ContextCompressor):
 
     # ------------------------------------------------------------------ turns older than the summary
 
+    def on_session_reset(self) -> None:
+        """Another session starts on this engine (/new, /resume): the head it saw is not that one's."""
+        super().on_session_reset()
+        self._vcc_first_head = None
+
     def _scan_window_handoffs(self, *args: Any, **kwargs: Any) -> Any:
         """Hermes's scan, returned unchanged. On the way the engine notes which leading turns of the
         window are older than the previous summary (see ``_TAIL_MARKER`` above).
@@ -712,52 +720,96 @@ class VccEngine(ContextCompressor):
             head = messages[first:start]
             self._vcc_first_head = (count, [_row_print(m) for m in head]) if head else None
             return None
-        if len(indices) != 1:
+        (summary_idx,) = indices if len(indices) == 1 else (None,)
+        if type(summary_idx) is not int or not start <= summary_idx < len(messages):
             return None
         remembered = getattr(self, "_vcc_first_head", None)
-        (summary_idx,) = indices
         if remembered is None:
             return self._vcc_find_unseen_head(messages, start, summary_idx, turns)
         seen_at, prints = remembered
-        if count != seen_at + 1 or type(summary_idx) is not int or not start <= summary_idx < len(messages):
+        if count != seen_at + 1:
             return None  # only the compaction right after the one that saw the head
         lead = messages[start:summary_idx][:len(prints)]
-        if len(lead) != len(prints) or turns[:len(lead)] != lead:
+        if [_row_print(m) for m in lead] == prints:
+            return self._vcc_leading(turns, lead) if self._vcc_opens_with_a_request(lead) else None
+        # The head without its last request, which was not answered yet: Hermes put a copy behind the summary.
+        asked = max((i for i, row in enumerate(prints) if row[0] == "user"), default=None)
+        if asked is None:
             return None
-        if any(not isinstance(m, Mapping) or m.get(_TAIL_MARKER) for m in lead):
-            return None  # a row Hermes carried in the tail is newer than the summary
-        if [_row_print(m) for m in lead] != prints:
+        rest = prints[:asked] + prints[asked + 1:]
+        front, copied = messages[start:summary_idx], self._vcc_restated(messages[summary_idx])
+        if front:
+            return self._vcc_leading(turns, front + copied) if [_row_print(m) for m in front] == rest else None
+        behind = messages[summary_idx + 1:][:len(rest)]
+        return self._vcc_leading(turns, copied + behind) if [_row_print(m) for m in behind] == rest else None
+
+    def _vcc_leading(self, turns: list[Any], rows: list[Any]) -> Optional[list[Any]]:
+        """``rows`` when they are what the window opens with and none of them is a row Hermes carried in the tail.
+        A window that ends among them has only the first ones."""
+        rows = rows[:len(turns)]
+        if not rows or turns[:len(rows)] != rows or any(not isinstance(m, Mapping) or m.get(_TAIL_MARKER) for m in rows):
             return None
-        return list(lead) if self._vcc_opens_with_a_request(lead) else None
+        return list(rows)
 
     def _vcc_opens_with_a_request(self, lead: list[Any]) -> bool:
         """The head has to open with a real user turn: the session's first request."""
-        opener = lead[0]
-        return bool(opener.get("role") == "user" and self._vcc_is_real_user(opener)
-                    and projector.content_text(opener.get("content")).strip())
+        opener = lead[0] if lead else None
+        return isinstance(opener, Mapping) and bool(
+            opener.get("role") == "user" and self._vcc_is_real_user(opener)
+            and projector.content_text(opener.get("content")).strip())
+
+    def _vcc_restated(self, summary_row: Mapping[str, Any]) -> list[Any]:
+        """The copy of an unanswered request that stands behind the summary in its row, as the scan hands it over."""
+        row = self._strip_context_summary_handoff_message(dict(summary_row))
+        return [row] if projector.is_restated(row) else []
 
     def _vcc_find_unseen_head(self, messages: list[Any], start: int, summary_idx: int, turns: list[Any]) -> Optional[list[Any]]:
         """The same rows for an engine that did not see the first compaction, which a restart leaves behind.
 
         They are all the rows in front of the summary, if the summary says so itself: behind a head with a
-        user turn, Hermes puts the summary in front of every tail row or into the first one."""
-        if type(summary_idx) is not int or not start < summary_idx < len(messages):
+        user turn, Hermes puts the summary in front of every tail row or into the first one. More rows than
+        Hermes protects were put there by something else, and so can any be with micro-compaction, which
+        leaves the user's turns in front of its own summary."""
+        if getattr(self, "_micro_compact_enabled", False):
             return None
-        lead, row = messages[start:summary_idx], messages[summary_idx]
-        if turns[:len(lead)] != lead or any(not isinstance(m, Mapping) or m.get(_TAIL_MARKER) for m in lead):
-            return None
-        if not self._vcc_opens_with_a_request(lead):
-            return None
-        # Hermes stamps a summary with the time of the newest row in it. An older Hermes stamps it with the
-        # time of the compaction, and then this says nothing.
-        times = [m.get("timestamp") for m in (*lead, row)]
-        if all(type(t) in (int, float) for t in times) and max(times[:-1]) > times[-1]:
+        end = self._align_boundary_forward(messages, start + max(0, int(self.protect_first_n)))
+        front, row = messages[start:summary_idx], messages[summary_idx]
+        if summary_idx > end:
             return None
         import agent.context_compressor as cc
 
         limits = projector.Limits(redact=_stable_redactor(cc._redact_compaction_text))
-        requests = self._vcc_find_head_requests({"messages": lead, "compress_start": len(lead)})
-        return list(lead) if projector.is_unlogged_head(requests, self._previous_summary, limits, _user_text) else None
+
+        def unlogged(rows: list[Any]) -> bool:
+            requests = self._vcc_find_head_requests({"messages": rows, "compress_start": len(rows)})
+            return projector.is_unlogged_head(requests, self._previous_summary, limits, _user_text)
+
+        def times(rows: list[Any]) -> Optional[list[float]]:
+            found = [m.get("timestamp") if isinstance(m, Mapping) else None for m in rows]
+            return found if all(type(t) in (int, float) for t in found) else None
+
+        # Hermes stamps a summary with the time of the newest row in it (since v1.0.1). An older Hermes stamps
+        # it with the time of the compaction, which is after every row it kept.
+        if front:
+            if not self._vcc_opens_with_a_request(front):
+                return None
+            stamps = times([*front, row])
+            if stamps and max(stamps[:-1]) > stamps[-1]:
+                return None
+            if unlogged(front):
+                return self._vcc_leading(turns, front)
+        copied = self._vcc_restated(row)
+        if not copied or not unlogged(copied):
+            return None
+        if front:
+            return self._vcc_leading(turns, front + copied)
+        # Behind the summary the head's rows and the tail's look the same, so only their times tell them apart.
+        behind, stamps = messages[summary_idx + 1:end], times(messages[summary_idx:end + 1])
+        if behind and stamps and len(stamps) == len(behind) + 2 and max(stamps[1:-1]) <= stamps[0] <= stamps[-1] \
+                and max(stamps[1:-1]) < stamps[-1] and not any(m.get("role") == "user" for m in behind):
+            return self._vcc_leading(turns, copied + behind)
+        # Nothing but the summary's log speaks for the copy alone, so that log has to be whole.
+        return self._vcc_leading(turns, copied) if projector.log_is_whole(self._previous_summary) else None
 
     # ------------------------------------------------------------------ rows around the window
 
@@ -770,19 +822,30 @@ class VccEngine(ContextCompressor):
         return [m for m in rows if m and m.get("role") == "user" and self._vcc_is_real_user(m)
                 and projector.content_text(m.get("content")).strip()]
 
-    def _vcc_find_lost_calls(self, scan: Any, given: Mapping[str, Any]) -> Optional[tuple[Any, dict[str, Any]]]:
-        """``(the row behind it, the calls)`` when Hermes merged the last summary into an assistant row that
-        had tool calls and no text. Without the summary nothing is left of its text, so Hermes keeps the
-        whole row out of the window, while the results of its calls are in it."""
+    def _vcc_find_lost_calls(self, scan: Any, given: Mapping[str, Any]) -> Optional[tuple[Any, list[Any], list[Any]]]:
+        """What Hermes loses of an assistant row with tool calls that it merged the last summary into:
+        ``(the row behind it, [the calls], their results)``, or None when that is nothing.
+
+        Without the summary nothing is left of a row that had no text, so Hermes keeps the whole row out of
+        the window, while the results of its calls are in it. And when the window ends at the row, with or
+        without text, the results are in the tail, where Hermes drops them for want of a call."""
         messages, indices = given.get("messages"), getattr(scan, "summary_indices", None)
         if not indices or not isinstance(messages, list):
             return None
         at = max(indices)
         row = messages[at]
-        if (row.get("role") != "assistant" or not row.get("tool_calls") or at + 1 >= len(messages)
-                or self._strip_context_summary_handoff_message(dict(row)) is not None):
+        if row.get("role") != "assistant" or not row.get("tool_calls") or at + 1 >= len(messages):
             return None
-        return messages[at + 1], {**row, "content": ""}
+        calls = [] if self._strip_context_summary_handoff_message(dict(row)) is not None else [{**row, "content": ""}]
+        ids = {tc.get("id") for tc in row["tool_calls"] if isinstance(tc, Mapping)}
+        end, results = given.get("compress_end"), []
+        if type(end) is int and end <= at + 1:
+            for behind in messages[at + 1:]:
+                if (not isinstance(behind, Mapping) or behind.get("role") != "tool"
+                        or behind.get("tool_call_id") not in ids):
+                    break
+                results.append(behind)
+        return (messages[at + 1], calls, results) if calls or results else None
 
     # ------------------------------------------------------------------ summary override
 
@@ -1024,13 +1087,16 @@ def _user_text(text: str) -> str:
     return words if isinstance(words, str) and words.strip() else text
 
 
-def _with_lost_calls(turns: list[Any], lost: Optional[tuple[Any, dict[str, Any]]]) -> list[Any]:
-    """``turns`` with the calls ``_vcc_find_lost_calls`` found, back in front of the row they stood before."""
+def _with_lost_calls(turns: list[Any], lost: Optional[tuple[Any, list[Any], list[Any]]]) -> list[Any]:
+    """``turns`` with what ``_vcc_find_lost_calls`` found: the calls back in front of the row they stood before,
+    or, when their results are lost too, all of it at the end, where the window stops."""
     if lost is not None:
-        behind, calls = lost
+        behind, calls, results = lost
+        if results:
+            return [*turns, *calls, *results]
         for i, turn in enumerate(turns):
             if turn is behind or turn == behind:  # equal, not the same: Hermes can hand over a copy
-                return [*turns[:i], calls, *turns[i:]]
+                return [*turns[:i], *calls, *turns[i:]]
     return turns
 
 
