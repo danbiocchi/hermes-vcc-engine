@@ -158,7 +158,7 @@ The full list, including the private Hermes internals the engine relies on, is i
 ```bash
 git clone https://github.com/danbiocchi/hermes-vcc-engine && cd hermes-vcc-engine
 uv venv --python 3.14 && uv pip install pytest
-.venv/bin/python -m pytest tests -q          # 979 tests; CI runs Python 3.11 to 3.14
+.venv/bin/python -m pytest tests -q          # 994 tests; CI runs Python 3.11 to 3.14
 
 PY=$(ls -d ~/.hermes/tools/python-*/bin/python3 | head -1)
 $PY -I bench/proofs.py --synthetic           # the log and the lists against the stored rows, with planted errors; CPU only

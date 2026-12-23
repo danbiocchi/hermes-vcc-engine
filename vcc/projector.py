@@ -17,7 +17,7 @@ import json
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 TASK_HEADING = "## Historical Task Snapshot"
 GOAL_HEADING = "## Goal"
@@ -323,14 +323,48 @@ _TOOL_KIND = {**dict.fromkeys(_SHELL_TOOLS, _SHELL), **dict.fromkeys(_PROCESS_TO
 # timeout over the cap, so the call's own arguments do not tell. The exit code is the start's: the
 # command has not finished. Its real exit arrives in a process_manage result.
 _BACKGROUND_STARTED = "Background process started"
-_STARTED = "started in the background"
-_KILLED = "killed"
-_NOT_RUN = "not run"
-_REFUSED = "not run (refused)"
+
+
+class _Run(NamedTuple):
+    """How one run of a command ended. ``str()`` is what Commands Run prints, and ``read`` gets the run back from it
+    at the next compaction. Nothing else looks at the words."""
+
+    how: str
+    detail: str = ""  # "exit 1", or the session id of a run that was started in the background
+
+    def __str__(self) -> str:
+        return f"{self.how} ({self.detail})" if self.detail else self.how
+
+    @classmethod
+    def read(cls, text: str) -> "_Run":
+        how, _, detail = text.partition(" (")
+        return cls(how, detail[:-1]) if len(detail) > 1 and detail.endswith(")") else cls(text)
+
+    @classmethod
+    def exited(cls, code: Any) -> "_Run":
+        return cls("succeeded", "exit 0") if int(code) == 0 else cls("failed", f"exit {code}")
+
+    @property
+    def worked(self) -> Optional[bool]:
+        """None: it says nothing of the command, because it never ran, runs on, was killed or left no outcome."""
+        if self.how.startswith("succeeded"):
+            return True
+        return False if self.how.startswith("failed") or self in (_UNFINISHED, _MASKED) else None
+
+    @property
+    def session(self) -> str:
+        """The id of a run that is still open ("" for a start from before 0.6.0, which has none)."""
+        return self.detail if self.how == _STARTED.how else ""
+
+
+_STARTED = _Run("started in the background")
+_KILLED = _Run("killed")
+_NOT_RUN = _Run("not run")
+_REFUSED = _Run("not run", "refused")
 _NEVER_RAN = (_NOT_RUN, _REFUSED)
-_UNFINISHED = "did not finish (effect unknown)"
-_MASKED = "likely failed (exit 0 of a pipe or fallback)"
-_NOT_KEPT = "outcome not kept"
+_UNFINISHED = _Run("did not finish", "effect unknown")
+_MASKED = _Run("likely failed", "exit 0 of a pipe or fallback")
+_NOT_KEPT = _Run("outcome not kept")
 # A session id as Hermes writes it ("proc_" and 12 hex digits), with room. Anything else is not
 # printed as one, and the result then reads as it did before.
 _SID = r"[A-Za-z0-9_.:-]{1,64}"
@@ -493,10 +527,10 @@ class _Result:
     changed: frozenset[str] = frozenset()  # files a failed call changed all the same: a patch that got half way
     session: str = ""  # shell result: the background session the command now runs in (no outcome yet)
     started: bool = False  # shell result: Hermes's answer to a background start
-    final: str = ""  # how a background process ended ("killed", "succeeded (exit 0)", "failed (exit N)")
+    final: Optional[_Run] = None  # how a background process ended
     command: str = ""  # the command such a result names
     stub: bool = False  # Hermes's stub of such a result, which names no command
-    outcome: str = ""  # Commands Run says this instead of what status says
+    outcome: Optional[_Run] = None  # Commands Run says this instead of what status says
     unknown: bool = False  # nothing says how the call ended: neither a failure nor a later success
     one_line: bool = False  # Hermes's stub of an exit 0 with one line of output: it can be a background start
     # Hermes says its non-zero exit code is not an error (_NOT_AN_ERROR). Its line is kept like a failed
@@ -737,7 +771,7 @@ def _unpack_preview(text: str) -> tuple[str, Optional[dict[str, Any]]]:
     return text, data
 
 
-def _process_final(data: Mapping[str, Any], exit_code: Any) -> str:
+def _process_final(data: Mapping[str, Any], exit_code: Any) -> Optional[_Run]:
     """How a background process ended, when a process_manage result with no error says so, else "".
 
     Only an exit is final: status "exited" (wait, poll) or "already_exited" (kill on a process that
@@ -747,17 +781,13 @@ def _process_final(data: Mapping[str, Any], exit_code: Any) -> str:
     itself exits non-zero by design (a later poll shows -15 with completion_reason "killed"): that is
     "killed", not a failure, as in Hermes's own stub for these results."""
     state = data.get("status")
-    if state == _KILLED:
+    if state == _KILLED.how:
         return _KILLED
     if state not in ("exited", "already_exited") or not isinstance(exit_code, int) or isinstance(exit_code, bool):
-        return ""
-    if data.get("completion_reason") == _KILLED:
+        return None
+    if data.get("completion_reason") == _KILLED.how:
         return _KILLED
-    return _final_of(exit_code)
-
-
-def _final_of(exit_code: Any) -> str:
-    return "succeeded (exit 0)" if int(exit_code) == 0 else f"failed (exit {exit_code})"
+    return _Run.exited(exit_code)
 
 
 def _nested_failure(data: Mapping[str, Any]) -> str:
@@ -838,7 +868,7 @@ def _result_from(text: str, limits: Limits, kind: int = 0, name: str = "") -> _R
         masked = exit_code == 0 and not flagged and isinstance(hint, str) and hint.startswith(_MASKED_HINTS)
         refused = (flagged or kind == _SHELL) and (
             data.get("status") in ("blocked", "pending_approval") or data.get("executed") is False)
-        final = _process_final(data, exit_code) if kind == _PROCESS and not flagged else ""
+        final = _process_final(data, exit_code) if kind == _PROCESS and not flagged else None
         meaning = data.get("exit_code_meaning")
         benign = (isinstance(meaning, str) and _NOT_AN_ERROR in meaning and type(exit_code) is int and exit_code != 0
                   and not flagged)
@@ -862,7 +892,7 @@ def _result_from(text: str, limits: Limits, kind: int = 0, name: str = "") -> _R
             stopped = kind == _SHELL and exit_code in _STOPPED_CODES and (
                 _STOPPED_RE.search(body[-200:]) or _STOPPED_RE.search(detail[:200]))
             result = _Result(False, status, excerpt, files, names,
-                             outcome=_REFUSED if refused else _MASKED if masked else _UNFINISHED if stopped else "",
+                             outcome=_REFUSED if refused else _MASKED if masked else _UNFINISHED if stopped else None,
                              changed=frozenset(path for path, _ in _files_of({k: data.get(k) for k in _CHANGED_KEYS})))
         else:
             status = f"exit {exit_code}" if isinstance(exit_code, int) else "ok"
@@ -912,7 +942,7 @@ def _result_from(text: str, limits: Limits, kind: int = 0, name: str = "") -> _R
             return _Result(False, "ERROR", clean(skipped.group(1) or "did not run", limits.error_chars, redact), [], names,
                            outcome=_REFUSED)
         if _BARE_STUB_RE.match(bare):
-            return _Result(True, _NOT_KEPT, "", [], [], unknown=True, outcome=_NOT_KEPT)
+            return _Result(True, _NOT_KEPT.how, "", [], [], unknown=True, outcome=_NOT_KEPT)
         failure = _FAILED_STUB_RE.fullmatch(plain)
         if failure:
             return _Result(False, "ERROR", clean(failure.group(1).removeprefix("FAILED: "), limits.error_chars, redact), [], names)
@@ -922,19 +952,19 @@ def _result_from(text: str, limits: Limits, kind: int = 0, name: str = "") -> _R
         ended = _PROCESS_STUB_RE.fullmatch(plain) if kind == _PROCESS else None
         if ended and int(ended.group(1)) != 0:
             code = ended.group(1)
-            return _Result(False, f"ERROR exit {code}", "", [], [], final=f"failed (exit {code})", stub=True)
+            return _Result(False, f"ERROR exit {code}", "", [], [], final=_Run("failed", f"exit {code}"), stub=True)
         stub = _TERMINAL_STUB_RE.fullmatch(bare)
         size = None if stub else _SIZE_STUB_RE.fullmatch(plain)
         if stub:  # the call line has the command already: print what the stub adds
             text = _POINTER_RE.sub("", bare[stub.end(1):]).removeprefix(", ")
             text = f"{text}: {shown}" if shown else text
             if stub.group(1) == "?":
-                return _Result(True, _NOT_KEPT, clean(text, limits.result_chars, redact), [], names, unknown=True, outcome=_NOT_KEPT)
+                return _Result(True, _NOT_KEPT.how, clean(text, limits.result_chars, redact), [], names, unknown=True, outcome=_NOT_KEPT)
             exit_code = int(stub.group(1))
         elif size:
             text = clean(shown or size.group(1) or "", limits.result_chars, redact)
             if name in _SILENT_STUBS or name.startswith(_WRAPPED_PREFIXES) or not size.group(1):
-                return _Result(True, _NOT_KEPT, text, [], names, unknown=True, outcome=_NOT_KEPT)
+                return _Result(True, _NOT_KEPT.how, text, [], names, unknown=True, outcome=_NOT_KEPT)
             return _Result(True, "ok", text, [], names)
     match = None if stub else _EXIT_RE.search(text[-_SCAN_TAIL:])
     if match:
@@ -945,11 +975,11 @@ def _result_from(text: str, limits: Limits, kind: int = 0, name: str = "") -> _R
     benign = meaning is not None and exit_code not in (None, 0) and _NOT_AN_ERROR in meaning.group(1)
     failed = (exit_code not in (None, 0) and not benign) or (exit_code is None and _has_error_text(sample))
     if preview and kind == _SHELL and exit_code is None:  # the start of the output, and no word on how it ended
-        return _Result(True, _NOT_KEPT, clean(text, limits.result_chars, redact), [], names, unknown=True, outcome=_NOT_KEPT)
+        return _Result(True, _NOT_KEPT.how, clean(text, limits.result_chars, redact), [], names, unknown=True, outcome=_NOT_KEPT)
     if failed:
         status = f"ERROR exit {exit_code}" if exit_code is not None else "ERROR"
         stopped = kind == _SHELL and exit_code in _STOPPED_CODES and _STOPPED_RE.search(text[-200:])
-        return _Result(False, status, clean(sample, limits.error_chars, redact), [], names, outcome=_UNFINISHED if stopped else "")
+        return _Result(False, status, clean(sample, limits.error_chars, redact), [], names, outcome=_UNFINISHED if stopped else None)
     status = f"exit {exit_code}" if exit_code is not None else "ok"
     return _Result(True, status, clean(text, limits.result_chars, redact), [], names, noted=benign,
                    one_line=stub is not None and exit_code == 0 and _ONE_LINE_RE.match(text) is not None)
@@ -1144,7 +1174,7 @@ def _reports(text: str, limits: Limits) -> tuple[list[tuple[str, Optional[str], 
             body = text[m.end():end]
             last = _LIST_END_RE.search(body)
             out.append((m.group(), m.group(1), None if m.group(2) == "None" else
-                        _exit_result(m.group(2), m.group(3) == _KILLED, "", body[:last.start()] if last else body, limits)))
+                        _exit_result(m.group(2), m.group(3) == _KILLED.how, "", body[:last.start()] if last else body, limits)))
         return out or [(text, None, None)], len(listed) == min(int(head.group(1)), 10)
     parts: list[str] = []
     for part in _NEXT_REPORT_RE.split(text[head.end():] if head else text):
@@ -1158,7 +1188,7 @@ def _exit_result(code: str, killed: bool, command: str, output: str, limits: Lim
     ok = killed or int(code) == 0
     return _Result(ok, f"exit {code}" if ok else f"ERROR exit {code}",
                    clean(output, limits.result_chars if ok else limits.error_chars, limits.redact), [], _error_names(_scan(output)),
-                   final=_KILLED if killed else _final_of(code), command=command)
+                   final=_KILLED if killed else _Run.exited(code), command=command)
 
 
 def _notice_from(text: str, limits: Limits) -> Optional[tuple[str, _Result]]:
@@ -1225,7 +1255,7 @@ class _Ended:
 
     sid: str
     command: str  # "" when the report names none
-    final: str
+    final: _Run
     ref: str
     ok: bool
     entry: str  # its Blocked entry, when it failed
@@ -1241,7 +1271,7 @@ class _Projection:
     lines: list[_Line] = field(default_factory=list)
     files: dict[str, list[str]] = field(default_factory=dict)  # path -> verbs, insertion ordered
     commands: list[str] = field(default_factory=list)
-    outcomes: dict[str, list[str]] = field(default_factory=dict)  # command -> outcome of each run, in order
+    outcomes: dict[str, list[_Run]] = field(default_factory=dict)  # command -> outcome of each run, in order
     error_names: dict[str, str] = field(default_factory=dict)  # name -> ref of first sighting
     blocked: dict[str, str] = field(default_factory=dict)  # key -> line, insertion ordered
     fixes: list[str] = field(default_factory=list)
@@ -1339,20 +1369,15 @@ def _commit_paths(files: dict[str, list[str]], entry: tuple[_Call, str, str, lis
         _add_file(files, path, verb)
 
 
-def _outcome(result: _Result) -> str:
+def _outcome(result: _Result) -> _Run:
     if result.outcome:
         return result.outcome
     if result.session:  # not a success: the command runs on, under this id
-        return f"{_STARTED} ({result.session})"
+        return _Run(_STARTED.how, result.session)
     status = result.status.removeprefix("ERROR").strip()
     if result.ok and status == "ok":
-        return "ran (no exit code)"  # nothing says it succeeded, only that nothing said it failed
-    word = "succeeded" if result.ok else "failed"
-    return f"{word} ({status})" if status and status != "ok" else word
-
-
-def _is_failure(run: str) -> bool:
-    return run.startswith("failed") or run in (_UNFINISHED, _MASKED)  # one that never ran says nothing of the command
+        return _Run("ran", "no exit code")  # nothing says it succeeded, only that nothing said it failed
+    return _Run("succeeded" if result.ok else "failed", status if status != "ok" else "")
 
 
 _NO_RESULT = "no result recorded"
@@ -1361,8 +1386,7 @@ _NO_RESULT = "no result recorded"
 _FIXED_LATER = "→ fixed later (message id not kept)"
 _CUT_MARK = "… then "  # older runs of this command are not shown
 _MAX_OUTCOME_GROUPS = 4
-# One group of _outcome_text(): a run as _outcome() words it (or the no-result note, or how a run
-# started in the background ended), and how often it repeated. The vocabulary is closed, which is
+# One group of _outcome_text(): a run as ``_Run`` prints it (or the no-result note), and how often it repeated. The vocabulary is closed, which is
 # what lets a previous summary be read back.
 _OUTCOME_GROUP_RE = re.compile(
     r"(no result recorded|ran \(no exit code\)|started in the background(?: \(" + _SID + r"\))?|killed|outcome not kept"
@@ -1370,15 +1394,10 @@ _OUTCOME_GROUP_RE = re.compile(
     r"|(?:succeeded|failed)(?: \(exit (?:-?\d{1,18}|True|False)\))?)"
     r"(?: \(([1-9]\d{0,8}) times\))?"
 )
-_Groups = list[tuple[str, int]]  # (run, times in a row), oldest first
+_Groups = list[tuple[_Run, int]]  # (run, times in a row), oldest first
 
 
-def _session_of(run: str) -> str:
-    """The session id in a "started in the background" run ("" for one from before 0.6.0 and for any other run)."""
-    return run[len(_STARTED) + 2:-1] if run.startswith(_STARTED) else ""
-
-
-def _add_groups(groups: _Groups, more: Iterable[tuple[str, int]]) -> None:
+def _add_groups(groups: _Groups, more: Iterable[tuple[_Run, int]]) -> None:
     """Append ``more`` to ``groups``; a run equal to the one before it joins that group."""
     for run, times in more:
         if groups and groups[-1][0] == run:
@@ -1397,12 +1416,12 @@ def _parse_outcome(text: str) -> tuple[bool, _Groups]:
     for part in (text[len(_CUT_MARK):] if cut else text).split(", then "):
         match = _OUTCOME_GROUP_RE.fullmatch(part)
         if match is None:
-            return False, [(text, 1)]
-        groups.append((match.group(1), int(match.group(2) or 1)))
+            return False, [(_Run.read(text), 1)]
+        groups.append((_Run.read(match.group(1)), int(match.group(2) or 1)))
     return cut, groups
 
 
-def _outcome_text(runs: list[str], older: Optional[tuple[bool, _Groups]] = None) -> str:
+def _outcome_text(runs: list[_Run], older: Optional[tuple[bool, _Groups]] = None) -> str:
     """'failed (exit 1), then succeeded (exit 0) (3 times)': the runs in order, repeats collapsed.
 
     ``runs`` are the runs of the turns projected now. ``older`` is what a previous summary (and turns
@@ -1414,7 +1433,7 @@ def _outcome_text(runs: list[str], older: Optional[tuple[bool, _Groups]] = None)
         return _NO_RESULT
     if len(parts) > _MAX_OUTCOME_GROUPS:
         cut, parts = True, parts[-_MAX_OUTCOME_GROUPS:]
-    text = ", then ".join(f"{r} ({n} times)" if n > 1 else r for r, n in parts)
+    text = ", then ".join(f"{r} ({n} times)" if n > 1 else str(r) for r, n in parts)
     return _CUT_MARK + text if cut else text
 
 
@@ -1559,10 +1578,9 @@ def _background_exit(proj: _Projection, sessions: dict[str, _Background], given:
     return True
 
 
-def _worked(runs: Iterable[str]) -> Optional[bool]:
+def _worked(runs: Iterable[_Run]) -> Optional[bool]:
     """Whether the last run that says how it ended was a success (None: no run says so)."""
-    return next((run.startswith("succeeded") for run in reversed(list(runs))
-                 if run.startswith("succeeded") or _is_failure(run)), None)
+    return next((run.worked for run in reversed(list(runs)) if run.worked is not None), None)
 
 
 def _settle(proj: _Projection) -> None:
@@ -1573,8 +1591,8 @@ def _settle(proj: _Projection) -> None:
     summary from before 0.6.0 has no ids; there the command's only start is it. With several, the order is not
     known: the exit is added at the end, and nothing is called fixed. A command whose history has no open
     start has had this exit reported before, or its start is among the runs no longer shown."""
-    open_runs = {_session_of(run): (command, i) for command, (_, groups) in proj.older_outcomes.items()
-                 for i, (run, _) in enumerate(groups) if _session_of(run)}
+    open_runs = {run.session: (command, i) for command, (_, groups) in proj.older_outcomes.items()
+                 for i, (run, _) in enumerate(groups) if run.session}
     placed: set[str] = set()  # the entries of the failures that have their place in the history already
     seats: dict[str, int] = {}  # Blocked key -> where in the history the run of its entry was started
     proj.ended = [end for end in proj.ended if end.sid not in proj.told or (end.command and not end.ok)]
@@ -1645,7 +1663,7 @@ def _settle(proj: _Projection) -> None:
             _add_groups(merged, [(end.final, 1), *groups[place + 1:]])
             proj.older_outcomes[command] = (cut, merged)
             if hits:  # the places of this command's other open runs may have moved
-                open_runs.update({_session_of(run): (command, i) for i, (run, _) in enumerate(merged) if _session_of(run)})
+                open_runs.update({run.session: (command, i) for i, (run, _) in enumerate(merged) if run.session})
             if command not in proj.commands:
                 proj.commands.insert(0, command)
         if end.final == _KILLED or (at < 0 and not said_before):
@@ -1653,7 +1671,7 @@ def _settle(proj: _Projection) -> None:
         for k in dict.fromkeys((key, filed)):
             if end.ok:
                 held = proj.blocked if k not in proj.blocked_run or proj.blocked.get(k) in placed else proj.replaced
-                if at < 0 or any(map(_is_failure, after)):
+                if at < 0 or any(run.worked is False for run in after):
                     continue
                 if any(run in _NEVER_RAN for run in after) and _worked([*(run for run, _ in groups[:at]), *after]) is not False:
                     continue  # the entry is about that call, which was made after this run
@@ -1665,7 +1683,7 @@ def _settle(proj: _Projection) -> None:
                     proj.fixes = [old + end.ref if fix == old + proj.resolved[k] else fix for fix in proj.fixes]
             elif proj.blocked.get(k) == end.entry:
                 seats[k] = at
-                if k in proj.replaced and (said_before or any(map(_is_failure, after))):
+                if k in proj.replaced and (said_before or any(run.worked is False for run in after)):
                     proj.blocked[k] = proj.replaced.pop(k)  # the entry of a newer run, or of this one, stands
                     placed.add(proj.blocked[k])
                 elif _worked(after + proj.outcomes.get(command, [])):
@@ -1675,7 +1693,7 @@ def _settle(proj: _Projection) -> None:
                     proj.bring_back(k)
                 else:
                     placed.add(end.entry)
-            elif at >= 0 and any(run.startswith("succeeded") for run in after):  # a run made after it had worked by then
+            elif at >= 0 and any(run.worked for run in after):  # a run made after it had worked by then
                 proj.fixes = [fix for fix in proj.fixes if not fix.startswith(f"{end.entry} → fixed")]
 
 
@@ -2049,24 +2067,24 @@ def _shorten_earlier(text: str, cap: int) -> str:
     return elide("\n\n".join(parts), cap)
 
 
-def _ends_of_lead(lead: _Projection, lines: Sequence[_Line], blocked: Sequence[str]) -> dict[str, tuple[str, bool, list[str]]]:
+def _ends_of_lead(lead: _Projection, lines: Sequence[_Line], blocked: Sequence[str]) -> dict[str, tuple[_Run, bool, list[str]]]:
     """What a previous summary says about the ends of processes that ``lead`` started: session id -> (how it
     ended, whether that summary has it as a run of the command, its entries in Blocked).
 
     That summary did not have their starts. It has the end under the command when the report named it."""
-    ends: dict[str, tuple[str, bool, list[str]]] = {}
+    ends: dict[str, tuple[_Run, bool, list[str]]] = {}
     refs: dict[str, list[str]] = {}
     for line in lines:
         end = _INHERITED_END_RE.match(line.text)
         hits = _find_sessions(end.group(2), lead.started) if end else []
         if end and len(hits) == 1:
-            ends.setdefault(hits[0], (_KILLED if end.group(3) != "ended" else _final_of(end.group(1) or "0"), True, []))
+            ends.setdefault(hits[0], (_KILLED if end.group(3) != "ended" else _Run.exited(end.group(1) or "0"), True, []))
             refs.setdefault(line.text.partition(" ")[0], []).append(hits[0])
     for bullet in blocked:
         nameless = _NAMELESS_RE.match(bullet)
         hits = _find_sessions(nameless.group(1), lead.started) if nameless else []
         if nameless and len(hits) == 1:
-            ends[hits[0]] = (_final_of(nameless.group(2)), False, [bullet])
+            ends[hits[0]] = (_Run.exited(nameless.group(2)), False, [bullet])
             continue
         key = _blocked_key(bullet) or ""
         for sid in refs.get(bullet.partition(" ")[0], ()):
@@ -2176,7 +2194,7 @@ def _merge_previous(previous: str, proj: _Projection, limits: Limits, budget: in
         proj.older_outcomes = older
         # An end that is reported once more: that summary, or ``lead``, has it, open or fixed.
         proj.told = {end.group(2) for end in (_INHERITED_END_RE.match(line.text) for line in old_lines) if end}
-        proj.told -= {_session_of(run) for _, groups in older.values() for run, _ in groups}
+        proj.told -= {run.session for _, groups in older.values() for run, _ in groups}
         proj.told.update(sid for sid, process in (lead.started if lead else {}).items() if process.done)
         old_names: dict[str, str] = {}
         for entry in _bullets(sections.get(ERROR_NAMES_HEADING, "")):
@@ -2232,12 +2250,12 @@ def _merge_previous(previous: str, proj: _Projection, limits: Limits, budget: in
         # file with the verb of a successful action), and not the message, so the entry has no ref.
         retried: set[str] = set()
         for cmd, (_, groups) in told.items():  # less the ends of processes that ``lead`` started
-            if any(run.startswith("succeeded") for run, _ in groups):
+            if any(run.worked for run, _ in groups):
                 retried.update(f"{tool}:{cmd}" for tool in _SHELL_TOOLS)
         for key in lead_blocked.keys() | superseded.keys():  # and those that were started after the failure
             cmd = key.partition(":")[2]
             if lead and key in lead.blocked_run and any(
-                    run.startswith("succeeded") for run in head_runs.get(cmd, ())[lead.blocked_run[key] + 1:]):
+                    run.worked for run in head_runs.get(cmd, ())[lead.blocked_run[key] + 1:]):
                 retried.add(key)
         for entry in files:
             path, verbs = _parse_file_entry(entry)

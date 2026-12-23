@@ -494,7 +494,7 @@ Each summary is read back and merged into the next one, so what the rules above 
 
 ### Unit and integration tests
 
-`pytest -q` runs 979 tests (`tests/`). None of them needs a model, a network or private data, and `HERMES_HOME` is a temporary folder that is removed at the end (`tests/conftest.py`).
+`pytest -q` runs 994 tests (`tests/`). None of them needs a model, a network or private data, and `HERMES_HOME` is a temporary folder that is removed at the end (`tests/conftest.py`).
 
 - **The projector** (`test_projector.py`, `test_reading.py`) needs nothing but Python. `test_reading.py` has a test for each thing 0.6.0 and 0.6.1 read or say differently. Several tests generate sessions: chains of compactions compared with one projection of the same session, 500 sessions with one command run in front and in the background in random order (no failure may be hidden), hostile text in every place a transcript can carry it, and the size limit at every budget. `test_bench.py` builds 6,000 user rows from known requests, notes and notices and checks that the projector and the checker each find those parts.
 - **The engine** (`test_engine.py`, `test_payload.py`) needs a Hermes checkout (`HERMES_AGENT_DIR`) and is skipped without one. It runs full `compress()` passes on Hermes's own code, with a function in place of the summary model that fails the test when it is called. It loads the plugin through Hermes's loader, types `/vcc` through the command dispatchers of the gateway, the Webapp and the TUI, and drives Hermes's own prune and idle routes with each option off and on. The results of background commands are built with Hermes's own process registry, so a change of their form in a Hermes update fails a test.

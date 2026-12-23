@@ -1137,13 +1137,42 @@ def test_rows_without_an_id_keep_their_position_in_the_ref():
 
 # --- command outcomes
 
-_RUNS = ["succeeded (exit 0)", "failed (exit 1)", "failed (exit 2)", "ran (no exit code)", "failed", "succeeded"]
+_RUNS = [p._Run.read(text) for text in ("succeeded (exit 0)", "failed (exit 1)", "failed (exit 2)", "ran (no exit code)", "failed", "succeeded")]
 
 
 def _expand(text):
     """The runs an outcome text shows, one entry per run."""
     cut, groups = p._parse_outcome(text)
-    return [run for run, times in groups for _ in range(times)]
+    return [str(run) for run, times in groups for _ in range(times)]
+
+
+@pytest.mark.parametrize("text, run, worked, session", [
+    ("succeeded (exit 0)", p._Run("succeeded", "exit 0"), True, ""),
+    ("succeeded", p._Run("succeeded"), True, ""),
+    ("failed (exit -15)", p._Run("failed", "exit -15"), False, ""),
+    ("failed", p._Run("failed"), False, ""),
+    ("did not finish (effect unknown)", p._UNFINISHED, False, ""),
+    ("likely failed (exit 0 of a pipe or fallback)", p._MASKED, False, ""),
+    ("not run", p._NOT_RUN, None, ""),
+    ("not run (refused)", p._REFUSED, None, ""),
+    ("killed", p._KILLED, None, ""),
+    ("outcome not kept", p._NOT_KEPT, None, ""),
+    ("ran (no exit code)", p._Run("ran", "no exit code"), None, ""),
+    ("no result recorded", p._Run(p._NO_RESULT), None, ""),
+    ("started in the background", p._STARTED, None, ""),
+    ("started in the background (proc_4dae56ca81f6)", p._Run("started in the background", "proc_4dae56ca81f6"), None, "proc_4dae56ca81f6"),
+])
+def test_a_run_says_what_its_printed_text_says(text, run, worked, session):
+    assert p._Run.read(text) == run and str(run) == text
+    assert (run.worked, run.session) == (worked, session)
+    assert p._parse_outcome(text) == (False, [(run, 1)])
+
+
+def test_two_runs_are_the_same_when_their_texts_are():
+    """A text in another form comes back as it was, whatever brackets it holds."""
+    rng = random.Random(3)
+    texts = {"".join(rng.choice(("failed", "exit 1", " (", ")", " ", "(", "x", "()")) for _ in range(rng.randint(1, 6))) for _ in range(3000)}
+    assert len({p._Run.read(text) for text in texts}) == len(texts) and all(str(p._Run.read(text)) == text for text in texts)
 
 
 def test_an_outcome_reads_back_into_the_runs_it_was_written_from():
@@ -1163,7 +1192,7 @@ def test_an_outcome_reads_back_into_the_runs_it_was_written_from():
     "… then … then failed", "exit 0", "succeeded (exit 0) (2 times) (3 times)", "failed (exit one)",
 ])
 def test_outcome_text_in_another_form_stays_one_run(text):
-    assert p._parse_outcome(text) == (False, [(text, 1)])
+    assert p._parse_outcome(text) == (False, [(p._Run.read(text), 1)])
     previous = p.project(terminal_turn("a", "make", "ok"), budget_chars=_BIG).replace(
         "`make` — succeeded (exit 0)", f"`make` — {text}")
     merged = _commands(p.project(terminal_turn("b", "make", "boom", 2), budget_chars=_BIG, previous=previous))
@@ -1180,14 +1209,14 @@ def test_runs_merge_across_compactions_as_in_one_projection():
         flat = [run for runs in passes for run in runs]
         assert text == p._outcome_text(flat)  # the newest four groups, whatever the compactions were
         shown = _expand(text)
-        assert flat[len(flat) - len(shown):] == shown
+        assert [str(run) for run in flat[len(flat) - len(shown):]] == shown
         assert text.startswith("… then ") == (len(shown) < len(flat))
 
 
 def test_the_cut_mark_survives_when_the_merged_groups_fit():
     older = p._parse_outcome("… then failed (exit 1), succeeded (exit 0)".replace(", s", ", then s"))
-    assert older == (True, [("failed (exit 1)", 1), ("succeeded (exit 0)", 1)])
-    assert p._outcome_text(["succeeded (exit 0)"], older) == "… then failed (exit 1), then succeeded (exit 0) (2 times)"
+    assert older == (True, [(p._Run("failed", "exit 1"), 1), (p._Run("succeeded", "exit 0"), 1)])
+    assert p._outcome_text([p._Run("succeeded", "exit 0")], older) == "… then failed (exit 1), then succeeded (exit 0) (2 times)"
 
 
 def test_six_runs_of_one_command_over_three_compactions_read_six_times():
@@ -2316,12 +2345,12 @@ def test_background_wording_reads_back_as_it_was_written():
         picked = [rng.choice(runs) for _ in range(rng.randint(1, 4))]
         text = p._outcome_text(picked)
         cut, groups = p._parse_outcome(text)
-        assert not cut and [run for run, times in groups for _ in range(times)] == picked
+        assert not cut and [str(run) for run, times in groups for _ in range(times)] == picked
         assert p._outcome_text([], (cut, groups)) == text
     # Wording that only looks like it is one run that nothing merges with, as any unknown outcome.
     for text in ("started in the background (a b)", f"started in the background ({_A}", "background proc_a failed",
                  "killed it", "started  in the background"):
-        assert p._parse_outcome(text) == (False, [(text, 1)])
+        assert p._parse_outcome(text) == (False, [(p._Run.read(text), 1)])
 
 
 def _background_session():

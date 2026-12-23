@@ -2799,7 +2799,7 @@ def test_hermes_answers_a_background_start_in_the_shape_the_projector_reads(monk
     assert bench.START_OUTPUT == projector._BACKGROUND_STARTED == data["output"]
     read = projector._result_from(json.dumps(data), projector.Limits(), projector._SHELL)
     assert (read.ok, read.status, read.started, read.session) == (True, "exit 0", True, sid)
-    assert projector._outcome(read) == f"started in the background ({sid})"
+    assert str(projector._outcome(read)) == f"started in the background ({sid})"
 
 
 def test_hermes_answers_a_command_ending_in_an_ampersand_in_the_same_shape(monkeypatch):
@@ -2828,10 +2828,10 @@ def test_hermes_reports_an_exit_in_the_shape_the_projector_reads():
         assert data == transcripts.process_exited(command, code, output) == bench.exited(command, code, output)
         assert "session_id" not in data  # the wait result names the command only
         read = projector._result_from(json.dumps(data), projector.Limits(), projector._PROCESS)
-        assert (read.final, read.command, read.ok) == (final, command, code == 0)
+        assert (str(read.final), read.command, read.ok) == (final, command, code == 0)
     data = snapshot(hermes_session(registry, "proc_4dae56ca81f6", command, output, 1), "already_exited")
     assert data == transcripts.process_exited(command, 1, output, status="already_exited")
-    assert projector._result_from(json.dumps(data), projector.Limits(), projector._PROCESS).final == "failed (exit 1)"
+    assert projector._result_from(json.dumps(data), projector.Limits(), projector._PROCESS).final == projector._Run("failed", "exit 1")
 
 
 def test_hermes_poll_wait_log_and_kill_of_an_exited_process_are_the_shapes_the_projector_reads():
@@ -2851,9 +2851,9 @@ def test_hermes_poll_wait_log_and_kill_of_an_exited_process_are_the_shapes_the_p
     assert reports["wait"] == transcripts.process_exited(command, 1, output)
     assert reports["log"] == transcripts.process_logged(sid, command, output.strip()) == bench.logged(sid, command, output.strip())
     assert reports["kill"] == transcripts.process_exited(command, 1, output, status="already_exited")
-    finals = {action: projector._result_from(json.dumps(data), projector.Limits(), projector._PROCESS).final
+    finals = {action: str(projector._result_from(json.dumps(data), projector.Limits(), projector._PROCESS).final)
               for action, data in reports.items()}
-    assert finals == {"poll": "failed (exit 1)", "wait": "failed (exit 1)", "log": "", "kill": "failed (exit 1)"}
+    assert finals == {"poll": "failed (exit 1)", "wait": "failed (exit 1)", "log": "None", "kill": "failed (exit 1)"}
 
 
 def test_hermes_wait_timeout_and_kill_of_a_running_process_are_the_shapes_the_projector_reads():
@@ -2887,18 +2887,18 @@ def test_hermes_wait_timeout_and_kill_of_a_running_process_are_the_shapes_the_pr
         assert report["pid"] is None
         report.update(uptime_seconds=7, pid=4242)
     assert running == transcripts.process_polled(sid, command, output) == bench.polled(sid, command, output)
-    assert (read(running).final, read(running).ok) == ("", True)
+    assert (read(running).final, read(running).ok) == (None, True)
     # The wait window ended: still running, by Hermes's own words, and nothing final for the projector.
     expected = transcripts.process_timed_out(command, output)
     assert {key: timeout.get(key) for key in ("status", "command", "output", "process_running")} == {
         key: expected[key] for key in ("status", "command", "output", "process_running")}
     assert set(timeout) == set(expected) == set(bench.timed_out(command, output))
-    assert (read(timeout).final, read(timeout).ok, read(timeout).status) == ("", True, "ok")
+    assert (read(timeout).final, read(timeout).ok, read(timeout).status) == (None, True, "ok")
     # The kill names no command and no exit code. The poll after it shows -15 and "killed".
     assert killed == transcripts.process_killed(sid, output) == bench.killed(sid, output)
-    assert (read(killed).final, read(killed).ok) == ("killed", True)
+    assert (read(killed).final, read(killed).ok) == (projector._KILLED, True)
     assert after == transcripts.process_polled(sid, command, output, -15, "killed") == bench.polled(sid, command, output, -15, "killed")
-    assert (read(after).final, read(after).ok, read(after).status) == ("killed", True, "exit -15")
+    assert (read(after).final, read(after).ok, read(after).status) == (projector._KILLED, True, "exit -15")
 
 
 def test_a_background_command_is_summarised_from_hermes_own_results(monkeypatch, no_llm):
@@ -2964,7 +2964,7 @@ def test_hermes_still_answers_a_command_moved_to_the_background_mid_run_in_the_s
     read = projector._result_from(json.dumps(bench.moved("proc_4dae56ca81f6", "collecting ...")), projector.Limits(),
                                   projector._SHELL)
     assert (read.ok, read.status, read.started, read.session) == (True, "ok", False, "proc_4dae56ca81f6")
-    assert projector._outcome(read) == "started in the background (proc_4dae56ca81f6)"
+    assert str(projector._outcome(read)) == "started in the background (proc_4dae56ca81f6)"
 
 
 # ----------------------------------------------------------------------------- 0.6.0: the budget, Hermes's own limits

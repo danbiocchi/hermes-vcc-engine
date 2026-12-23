@@ -14,7 +14,6 @@ Known problems and planned work. Item numbers stay as they are, because the chan
 | 29 | Hermes caps a summary at 5% of the window, so `budget_ratio` above `0.05` has no effect | Hermes behaviour | low |
 | 30 | Reasons are found by English words only | gap | low |
 | 31 | With a small size limit, two runs of one command can be counted as one | gap | low |
-| 32 | Outcomes are compared as the text they are printed as | code | low |
 | 33 | Rows that Hermes joined without noting their lengths are split by rules | gap | low |
 
 ### 13. Hermes compacts an idle chat at half the configured threshold
@@ -63,10 +62,6 @@ With several background runs of one command at a time, the "fixed" line of a ref
 
 For tools other than the shell there is no Commands Run to look into. When such a call failed in the first messages of a session and its retry was skipped or refused before the first compaction, Blocked shows the retry.
 
-### 32. Outcomes are compared as the text they are printed as
-
-`vcc/projector.py` keeps a run's outcome as the words of Commands Run ("failed (exit 1)"), because a later compaction reads them back from the summary. A small type with one reader and one writer would be safer to change. It is a rewrite of the merge without a visible gain, so it waits for a change that needs it.
-
 ### 33. Rows that Hermes joined without noting their lengths are split by rules
 
 Hermes joins user rows that follow each other. From v1.0.8 on it notes the length of each, in memory only, and each row is read by itself. Without that note the split has to go by the text, and a doubt is settled so that no output passes for a request: a request between two reports of background processes can count as output. A model switch between two requests stays in the text, as if the user had quoted it, and so does what a shell hook printed, inside the lines that say so. So does the rest of a personality whose own text has a "]" in front of a blank line.
@@ -98,6 +93,7 @@ Hermes joins user rows that follow each other. From v1.0.8 on it notes the lengt
 | 25 | Under pressure the lists gave way to the log, down to no entry at all | 0.6.0: each part has a share |
 | 26 | At the second compaction Hermes's own task snapshot names the session's first request | handled in 0.5.0; a test says when Hermes changes it |
 | 28 | Several open background runs of the same command could not be told apart in a later compaction | 0.6.0: a summary gives the process id of each. Only summaries of 0.5.0 and older have none |
+| 32 | Outcomes were compared as the text they are printed as | after 0.6.1: one small type prints a run and reads it back |
 
 ## By design
 

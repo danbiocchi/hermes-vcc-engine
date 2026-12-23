@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- For developers: how a run of a command ended is a small type (`_Run` in `vcc/projector.py`) with one place that prints it and one that reads it back. It was text that seven places searched for words. No summary changes: 174 outputs on 29 saved sessions and 42,428 on random ones are the same as with 0.6.1, byte for byte.
+
 ## 0.6.1
 
 Fixes from a review of 0.6.0 against its own changelog: places where a summary did not do what that text says. Each fix has a test that fails on 0.6.0.
