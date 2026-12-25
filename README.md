@@ -76,7 +76,7 @@ The sample is shortened. The [full output](docs/HOW-IT-WORKS.md#a-worked-example
 
 ## The evidence
 
-All numbers come from real Hermes sessions on real hardware: Qwen3.8-27B (IQ3_S, llama.cpp) on a GTX 1080 + GTX 1070, with version 0.4.0 of the plugin unless a row says 0.6.0.
+All numbers come from real Hermes sessions on real hardware: Qwen3.8-27B (IQ3_S, llama.cpp) on a GTX 1080 + GTX 1070, with version 0.4.0 of the plugin unless a row names another.
 
 The recall test took 23 real compaction windows and asked the model 416 machine-graded questions about what happened before the cut, each in two wordings. The model saw the exact message list Hermes sends after compaction.
 
