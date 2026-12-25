@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.2
 
 - **A first compaction in the middle of a task no longer turns the log around.** When Hermes compacts before the first request is answered, it moves the summary in front of the first messages. The next summary then took them for newer ones: a failure that was fixed long ago went to Blocked, and a command read "succeeded, then failed" when it was the other way round. On random sessions compacted mostly in the middle of a turn, the second summary was out of order in 178 of 300 before and in none of 671 now. In 5 of the 671 a later one still is, all with more than three protected messages.
 - **After a restart the log stays in order.** When Hermes was restarted between the first and the second compaction, the first messages of the session were logged behind newer ones. The previous summary itself shows that they are not in it yet, so a new engine now puts them where they belong. The exceptions are in `docs/HOW-IT-WORKS.md` (a first request repeated word for word, micro-compaction, a Hermes older than v1.0.1).

@@ -92,8 +92,8 @@ The lead over stock Hermes is +14.8 points (95% CI +10.7 to +19.1, p < 0.001). I
 | Wait before the model can start replying, median | 539 s | **70 s** |
 | Model calls per compaction | 1 long generation | **0** |
 | Same input gives the same summary | No | **Yes** |
-| Statements of a summary that contradict the stored messages, 21 real sessions (0.6.1) | not applicable | **0 of 2,589** |
-| `[#N]` links that open the right message, 41 stored summaries (0.6.1) | not applicable | **856 / 856** |
+| Statements of a summary that contradict the stored messages, 21 real sessions (0.6.2) | not applicable | **0 of 2,589** |
+| `[#N]` links that open the right message, 45 stored summaries (0.6.2) | not applicable | **1,013 / 1,013** |
 
 What these numbers don't show:
 

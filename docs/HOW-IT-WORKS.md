@@ -524,7 +524,7 @@ What it checks is in section 5a. How it is run:
 
 Words in the output: `verified`; `mismatched`; `not_checkable` (the rows do not say); `same_target_other_arguments` (the fix is a call of the same tool on the same target with other arguments, for example another patch of the same file); `partly_in_an_entry_left_out_earlier` (an earlier summary left the entry out for size, and the count line says so).
 
-Measured for 0.6.1, at 6,000 and 23,592 chars together:
+Measured for 0.6.2, at 6,000 and 23,592 chars together:
 
 | | generated, one projection | generated, three in a row | real sessions, one projection | real sessions, three in a row |
 |---|---|---|---|---|
@@ -539,7 +539,7 @@ Measured for 0.6.1, at 6,000 and 23,592 chars together:
 | counts | 360 of 360 | 360 of 360 | 252 of 252 | 252 of 252 |
 | planted errors rejected | 2,794 of 2,794, both columns together | | 1,612 of 1,612, both columns together | |
 
-The rest is not checkable, or a fix by a call with other arguments. All 856 `[#N]` references in 41 stored summaries of real sessions open the right message.
+The rest is not checkable, or a fix by a call with other arguments. All 1,013 `[#N]` references in 45 stored summaries of real sessions open the right message.
 
 Version 0.6.0 of the reader was written against Hermes's source and not against the projector. That found 11 mistakes in the projector that its own tests had not, and the run on real sessions four more. In 1,040 further random sessions, 400 in three compactions and 640 in six, one summary is wrong in one place: it leaves out the fix of a call that never started. An independent review in three rounds then found 18 more mistakes. 17 are fixed, each with a test; the last one is item 31 in the [backlog](BACKLOG.md). A review of 0.6.0 against its own changelog found what 0.6.1 fixes. The reader has those rules too, again written apart from the projector. On the same 4,400 random sessions, once and in two to six compactions, it finds 847 wrong places in the summaries of 0.6.0 and 27 in those of 0.6.1, 25 of them a "fixed" line that is missing or misplaced where several runs of one command overlap (item 31). In 51,000 random sessions with refused, skipped and stopped commands, cut into up to four compactions, every open failure and every run is right.
 
