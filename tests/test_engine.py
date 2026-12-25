@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import time
+import types
 
 import pytest
 
@@ -609,6 +610,99 @@ def test_summary_budget_is_small_relative_to_the_window():
     eng.update_model(model="local/qwen", context_length=98_304)
     budget = eng._vcc_budget_chars(long_session(300, output_chars=3000))
     assert budget <= int(98_304 * 0.06) * 4
+
+
+def small_session(rounds, chars=500, start=0):
+    return [m for i in range(start, start + rounds)
+            for m in terminal_turn(f"s{i}", f"cat src/part{i}.py", (f"line {i} of the listing\n" * 200)[:chars])]
+
+
+def small_engine(**overrides):
+    eng = make_engine(**{"protect_first_n": 3, "protect_last_n": 3, "config_context_length": 98_304, **overrides})
+    eng.tail_token_budget = 60
+    return eng
+
+
+_SMALL_HEAD = [user("Look at the module. " + "Background text. " * 200), assistant("I will."), user("Go on.")]
+_SMALL_TAIL = [assistant("Nearly there, one more step."), user("What is left?"), assistant("The release notes.")]
+
+
+def count_projections(monkeypatch):
+    budgets, real = [], sys.modules["engine"].projector.project
+
+    def counting(*args, **kwargs):
+        budgets.append(kwargs["budget_chars"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sys.modules["engine"].projector, "project", counting)
+    return budgets
+
+
+def test_a_small_first_window_shrinks_the_transcript(monkeypatch, cc, no_llm):
+    """Hermes refuses a compaction that makes the transcript longer. The budget has a floor of 2,000 tokens,
+    and what Hermes puts around a summary comes on top (issue 4)."""
+    messages = session(_SMALL_HEAD, small_session(9), _SMALL_TAIL)
+    before = cc.estimate_messages_tokens_rough(messages)
+    eng = small_engine()
+    out = eng.compress(copy.deepcopy(messages), force=True)
+    assert cc.estimate_messages_tokens_rough(out) < before
+    log = sys.modules["engine"].projector.split_sections(summary_of(eng, out))[1]["## Detailed Session Log (oldest first)"]
+    assert "cat src/part7.py" in log  # it still has one
+
+
+def test_a_window_no_summary_can_shrink_is_left_to_hermes(monkeypatch, cc, no_llm):
+    """What stands around a summary is longer than these messages. A stub of a summary would not help either."""
+    budgets = count_projections(monkeypatch)
+    messages = session(_SMALL_HEAD, small_session(3), _SMALL_TAIL)
+    eng = small_engine()
+    body = summary_of(eng, eng.compress(copy.deepcopy(messages), force=True))
+    assert len(budgets) == 1 and "cat src/part1.py" in body
+    assert cc.estimate_messages_tokens_rough([user(eng._with_summary_prefix("x"))]) > 400
+
+
+def small_talk(rounds, start=0):
+    return [m for i in range(start, start + rounds) for m in (user(f"And part {i}?"), assistant(f"Part {i} is fine."))]
+
+
+def test_a_small_later_window_shrinks_the_transcript(cc, no_llm):
+    """The new summary carries the previous one, and the few new messages are shorter than what it adds."""
+    eng = small_engine()
+    messages = eng.compress(session(_SMALL_HEAD, small_talk(30), _SMALL_TAIL), force=True)
+    messages += [*small_talk(3, start=100), *copy.deepcopy(_SMALL_TAIL)]
+    before, first = cc.estimate_messages_tokens_rough(messages), summary_of(eng, messages)
+    out = eng.compress(copy.deepcopy(messages), force=True)
+    assert cc.estimate_messages_tokens_rough(out) < before
+    second = summary_of(eng, out)
+    assert len(second) > len(first) and "And part 29?" in second and "And part 101?" in second
+
+
+def test_a_list_of_archives_that_goes_away_counts_as_saved(cc, no_llm):
+    """Hermes lists the archived results below a summary. In a stored session the next summary does not get
+    that list again, so it has that much more room."""
+    if not hasattr(cc, "strip_archive_list"):
+        pytest.skip("this Hermes writes no list of archives")
+    eng = small_engine()
+    messages = eng.compress(session(_SMALL_HEAD, small_session(30), _SMALL_TAIL), force=True)
+    messages += [*small_session(3, start=100), *copy.deepcopy(_SMALL_TAIL)]
+    row = next(m for m in messages if eng._is_context_summary_message(m))
+    listed = len(row["content"]) - len(cc.strip_archive_list(row["content"]))
+    assert listed > 1500
+    scan = types.SimpleNamespace(summary_indices={messages.index(row)})
+    for key in (cc._DB_PERSISTED_MARKER, "_row_id"):
+        row.pop(key, None)
+    assert eng._vcc_find_dropped_chars(scan, {"messages": messages}) == 0  # not stored: Hermes writes it again
+    row["_row_id"] = 7
+    assert eng._vcc_find_dropped_chars(scan, {"messages": messages}) == listed
+    window = small_session(3, start=100)
+    over = eng._vcc_chars_over("x" * 12_000, window, "")
+    assert over > listed and over - eng._vcc_chars_over("x" * 12_000, window, "", listed) == listed // 4 * 4
+
+
+def test_a_summary_that_saves_enough_is_written_once(monkeypatch, cc, no_llm):
+    budgets = count_projections(monkeypatch)
+    eng = make_engine()
+    eng.compress(session(fix_the_build(), long_session(60, output_chars=1500)), force=True)
+    assert len(budgets) == 1
 
 
 def test_clone_is_independent():
@@ -1625,8 +1719,8 @@ def _archive_module():
 def test_a_pointer_stub_is_read_as_one_exactly_when_hermes_reads_its_pointer():
     """Hermes's own check (tools/results.has_archive_pointer) against the projector's reading of the same
     result, so this fails the day Hermes changes the pointer pattern. A stub that is not read as one is a
-    command with no exit code. Hermes writes the path with "/" on every system; a path with a space in it
-    (a HERMES_HOME with a space) is no pointer to either."""
+    command with no exit code. Hermes writes the path with "/" on every system; one with a space in it
+    (a HERMES_HOME with a space) is a pointer to Hermes after v1.1.1 only."""
     import projector
 
     results = _archive_module()
@@ -1640,7 +1734,7 @@ def test_a_pointer_stub_is_read_as_one_exactly_when_hermes_reads_its_pointer():
         turns = [user("Build it."), assistant("", [call("t1", "terminal", command="make all")]),
                  result("t1", text, "terminal")]
         read = "- `make all` \u2014 succeeded (exit 0)" in projector.project(turns, budget_chars=8000)
-        assert read == results.has_archive_pointer(text), path
+        assert read == (results.has_archive_pointer(text) or path.startswith("~/my hermes/cache")), path
         seen.add(read)
     assert seen == {True, False}
 
@@ -2225,7 +2319,7 @@ def four_compactions(monkeypatch, chain, with_user_turns=True, reissue_ids=False
             eng = chain_engine(**engine_kwargs)
         seen.clear()
         messages = eng.compress(messages, force=True)
-        (projected,) = seen
+        projected = seen[-1]  # the one that was used: a small window can be projected twice
         body = summary_of(eng, messages)
         out.append({"older": projected["kwargs"]["older_turns"], "turns": projected["turns"],
                     "lines": chain.log_lines(engine_mod.projector, body),
@@ -2526,6 +2620,30 @@ def test_the_result_of_a_call_beside_the_summary_is_not_lost_at_the_end_of_the_w
     assert found is None or found[2] == []
 
 
+def test_rows_that_hermes_marks_as_older_are_still_the_ones_the_engine_saw(monkeypatch, no_llm):
+    """Hermes after v1.1.1 marks its copies of the rows in front of the summary, so they are not equal to the
+    rows of the transcript any more."""
+    import agent.context_compressor as cc
+
+    real = cc.ContextCompressor._scan_window_handoffs
+
+    def marking(self, messages, compress_start, *args, **kwargs):
+        scan = real(self, messages, compress_start, *args, **kwargs)
+        lead = min(scan.summary_indices, default=compress_start) - compress_start
+        scan.turns_to_summarize = [{**m, "_before_previous_summary": True} if i < lead else m
+                                   for i, m in enumerate(scan.turns_to_summarize)]
+        return scan
+
+    monkeypatch.setattr(cc.ContextCompressor, "_scan_window_handoffs", marking)
+    chain = load_chain()
+    numbered = chain._Session()
+    eng = chain_engine()
+    out = eng.compress(session(numbered.segment(True, first=True)), force=True) + numbered.segment(True)
+    out = eng.compress(out, force=True)
+    assert eng.get_status()["vcc_older_turns"] == 3
+    assert "_before_previous_summary" not in json.dumps(out, default=str)
+
+
 def test_rows_in_front_of_the_summary_are_not_trusted_without_proof(monkeypatch, no_llm):
     """Each guard, on the layout of a second compaction: a real head, one summary, the engine that saw it."""
     chain = load_chain()
@@ -2539,7 +2657,8 @@ def test_rows_in_front_of_the_summary_are_not_trusted_without_proof(monkeypatch,
 
     def noted(msgs=messages, engine=eng):
         scan = engine._scan_window_handoffs(msgs, 1, end, msgs[1:end])
-        assert scan.turns_to_summarize[:3] == msgs[1:4]  # Hermes's own result, whatever the engine noted
+        handed = [sys.modules["engine"]._unmarked(m) for m in scan.turns_to_summarize[:3]]
+        assert handed == msgs[1:4]  # Hermes's own result, whatever the engine noted
         return engine._vcc_older_rows
 
     assert noted() == messages[1:4]
@@ -2736,15 +2855,17 @@ def test_the_task_snapshot_keeps_the_previous_summarys_request_at_the_second_com
 
 
 def test_hermes_still_names_the_first_request_where_the_engine_keeps_the_later_one(no_llm):
-    """A tripwire for a Hermes update. Hermes writes the first request here: its snapshot says "historical
-    only" and the newest request is in the tail, so this is how it is meant to work, and it is not filed
-    as a Hermes bug. The engine's grounding (engine._generate_summary) is right whatever Hermes does, as it
+    """A tripwire for a Hermes update. Up to v1.1.1 Hermes writes the first request here; after it, Hermes marks
+    the rows in front of the summary and leaves the model's words. The engine's grounding (engine._generate_summary) is right whatever Hermes does, as it
     is only given turns newer than the later request. If this fails, Hermes changed what it grounds the
     snapshot in, the head rows or the window: nothing in vcc is broken, but its narrower grounding may now
     be the same as Hermes's and can be simplified."""
     _, tasks, _ = _second_compaction_with_only_the_head_in_the_window(stock=True)
     assert f"'{_LATER}'" in tasks[0]
-    assert f"'{_FIRST}'" in tasks[1], f"Hermes now writes {tasks[1]!r} at the second compaction"
+    import agent.context_compressor as cc
+
+    expected = "(the model's words)" if hasattr(cc, "is_before_summary") else f"'{_FIRST}'"
+    assert expected in tasks[1], f"Hermes now writes {tasks[1]!r} at the second compaction"
 
 
 def test_a_first_summary_with_no_request_in_its_window_names_the_one_in_front_of_it(no_llm):
@@ -3997,7 +4118,7 @@ def test_the_request_hermes_joined_to_a_sub_agents_report_is_the_task(no_llm):
         rows = [{**user(report + "\n\nLeave it [for now]."), "_merged_turn_prefix": report}]
     else:
         rows, repairs = _merge_consecutive_users([user(report), user("Leave it [for now].")])
-        assert len(rows) == repairs == 1
+        assert (len(rows), repairs) in ((1, 1), (2, 0))  # Hermes 1.1.1 leaves the two rows apart
     eng = make_engine()
     work = [m for m in long_session(12, output_chars=600) if m["role"] != "user"]
     out = eng.compress(session([user("Get the build green."), assistant("On it."), *rows], work, [user("And then?")]), force=True)

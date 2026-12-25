@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import time
+from functools import partial
 from typing import Any, Callable, Mapping, Optional
 
 from agent.context_compressor import ContextCompressor
@@ -58,6 +59,12 @@ _DEFAULTS: dict[str, Any] = {
     "idle_compaction": False,    # True: let Hermes compact an idle chat that is under the compaction threshold
 }
 _CHARS_PER_TOKEN = 4  # same rough ratio Hermes's own estimator uses
+# A summary has to be shorter than the messages it replaces, or it is written again with a smaller limit
+# (_vcc_chars_over). Hermes adds to it afterwards: about 150 tokens around it, and a line with a path of
+# about 25 for each tool result over 200 chars, which it archives.
+_ADDED_TOKENS, _ARCHIVED_TOKENS, _ARCHIVED_FROM_CHARS = 150, 30, 200
+# The second one is 400 chars shorter than it has to be, or it would save nothing. Below 3,000 no log is left.
+_REFIT_SAVES_CHARS, _SMALLEST_REFIT_CHARS = 400, 3000
 
 # On every automatic compaction, and on /compress with no topic, Hermes passes a focus string it
 # builds itself from the last three user turns ("Recent user focus:" and one "- <turn>" line each).
@@ -135,6 +142,11 @@ def _row_print(message: Any) -> tuple:
     calls = tuple(tc.get("id") for tc in message.get("tool_calls") or () if isinstance(tc, Mapping))
     text = projector.content_text(message.get("content")) if role == "user" else ""
     return (role, calls, message.get("tool_call_id"), text)
+
+
+def _unmarked(row: Any) -> Any:
+    """``row`` as it stands in the transcript. Hermes after v1.1.1 marks its copies of the rows in front of a summary."""
+    return {k: v for k, v in row.items() if k != "_before_previous_summary"} if isinstance(row, Mapping) else row
 
 
 def _section(cfg: Mapping[str, Any], *path: str) -> Mapping[str, Any]:
@@ -682,10 +694,11 @@ class VccEngine(ContextCompressor):
         another signature or result shape nothing is noted, which keeps the order of 0.4.5."""
         scan = super()._scan_window_handoffs(*args, **kwargs)
         given = dict(zip(_SCAN_ARGS, args)) | kwargs
-        self._vcc_head_requests, self._vcc_lost_calls = [], None
+        self._vcc_head_requests, self._vcc_lost_calls, self._vcc_dropped_chars = [], None, 0
         try:
             self._vcc_head_requests = self._vcc_find_head_requests(given)
             self._vcc_lost_calls = self._vcc_find_lost_calls(scan, given)
+            self._vcc_dropped_chars = self._vcc_find_dropped_chars(scan, given)
         except Exception as exc:  # a shape the engine does not know: the turns go as Hermes hands them over
             logger.debug("vcc: could not read the rows around the window (%s: %s)", type(exc).__name__, exc)
         try:
@@ -747,7 +760,8 @@ class VccEngine(ContextCompressor):
         """``rows`` when they are what the window opens with and none of them is a row Hermes carried in the tail.
         A window that ends among them has only the first ones."""
         rows = rows[:len(turns)]
-        if not rows or turns[:len(rows)] != rows or any(not isinstance(m, Mapping) or m.get(_TAIL_MARKER) for m in rows):
+        if (not rows or any(not isinstance(m, Mapping) or m.get(_TAIL_MARKER) for m in rows)
+                or [_unmarked(m) for m in turns[:len(rows)]] != rows):
             return None
         return list(rows)
 
@@ -861,6 +875,43 @@ class VccEngine(ContextCompressor):
         tokens = min(by_window, by_content, opts["max_budget_tokens"])
         return max(opts["min_budget_tokens"], tokens) * _CHARS_PER_TOKEN
 
+    def _vcc_find_dropped_chars(self, scan: Any, given: Mapping[str, Any]) -> int:
+        """How long the lists of archived results are that go away with the earlier summaries.
+
+        Hermes writes such a list below a summary and keeps it out of ``_previous_summary``. When the row is
+        stored, the list stays there and is not written again (``_assemble_with_archive_list``)."""
+        import agent.context_compressor as cc
+
+        strip, stored = getattr(cc, "strip_archive_list", None), getattr(cc, "_DB_PERSISTED_MARKER", None)
+        messages, indices = given.get("messages"), getattr(scan, "summary_indices", None)
+        if not (callable(strip) and isinstance(messages, list) and isinstance(indices, (set, frozenset))):
+            return 0  # Hermes before v0.23.6 writes no list
+        texts = [projector.content_text(messages[i].get("content")) for i in indices
+                 if messages[i].get(stored) or isinstance(messages[i].get("_row_id"), int)]
+        return sum(len(text) - len(strip(text)) for text in texts)
+
+    def _vcc_chars_over(self, summary: str, turns: list[dict[str, Any]], previous: str, dropped_chars: int = 0) -> int:
+        """How many chars ``summary`` is too long to make the transcript shorter.
+
+        When a compaction makes the transcript longer, Hermes cuts the summary to 8,000 chars, whatever stands
+        there, and refuses the compaction if that is not enough. The summary of a small window can be longer
+        than the window although it is within its budget: with all that Hermes puts around it, the shortest one
+        is about 670 tokens. The previous summary, which it replaces too, counts in full, with its list of
+        archived results (``dropped_chars``)."""
+        import agent.context_compressor as cc
+
+        def tokens(text: str) -> int:
+            return cc.estimate_messages_tokens_rough([{"role": "user", "content": self._with_summary_prefix(text)}])
+
+        # Without the keys Hermes notes in memory only, so that a restarted engine measures the same.
+        rows = [{k: v for k, v in m.items() if not k.startswith("_")} for m in turns if isinstance(m, Mapping)]
+        replaced = cc.estimate_messages_tokens_rough(rows) + (tokens(previous) if previous else 0)
+        replaced += dropped_chars // _CHARS_PER_TOKEN
+        archived = sum(m.get("role") == "tool" and len(projector.content_text(m.get("content"))) > _ARCHIVED_FROM_CHARS
+                       for m in rows)
+        added = _ADDED_TOKENS + _ARCHIVED_TOKENS * archived
+        return max(0, tokens(summary) + added - replaced) * _CHARS_PER_TOKEN
+
     def _vcc_is_real_user(self, message: Mapping[str, Any]) -> bool:
         try:
             return not self._is_synthetic_compression_user_turn(message)
@@ -883,6 +934,7 @@ class VccEngine(ContextCompressor):
         older_rows, self._vcc_older_rows = getattr(self, "_vcc_older_rows", None), None
         head_requests, self._vcc_head_requests = getattr(self, "_vcc_head_requests", None) or [], []
         lost_calls, self._vcc_lost_calls = getattr(self, "_vcc_lost_calls", None), None
+        dropped_chars, self._vcc_dropped_chars = getattr(self, "_vcc_dropped_chars", 0), 0
         # An argument this engine does not know: Hermes's own summary takes it, unless LLM summaries are
         # off (fallback_to_llm: false), in which case the projection runs without it.
         unknown = bool(args or kwargs) and self._vcc_options["fallback_to_llm"]
@@ -916,8 +968,8 @@ class VccEngine(ContextCompressor):
                 has_user_turn = self._transcript_has_real_user_turn(turns_to_summarize)
 
             # Equality, not identity: Hermes's prepared pass hands this method a deep copy of the turns.
-            older = len(older_rows) if (older_rows and previous
-                                        and turns_to_summarize[:len(older_rows)] == older_rows) else 0
+            older = len(older_rows) if (older_rows and previous and older_rows == [
+                _unmarked(m) for m in turns_to_summarize[:len(older_rows)]]) else 0
             redact = cc._redact_compaction_text
             if not previous:
                 redacted_previous = None
@@ -931,9 +983,9 @@ class VccEngine(ContextCompressor):
             # summary that is not one of vcc's, a tool call and its result on two sides of the split).
             used = projector.older_turns_used(turns_to_summarize, older, redacted_previous)
 
-            body = projector.project(
+            project = partial(
+                projector.project,
                 _with_row_ids(self, _with_lost_calls(turns_to_summarize, lost_calls)),
-                budget_chars=self._vcc_budget_chars(turns_to_summarize, redacted_previous),
                 session_id=getattr(self, "_session_id", "") or "",
                 previous=redacted_previous,
                 is_real_user=self._vcc_is_real_user,
@@ -944,9 +996,6 @@ class VccEngine(ContextCompressor):
                 head_requests=head_requests,
                 user_text=_user_text,
             )
-            if not has_user_turn:
-                body = _force_no_user_task(body)
-
             # Same post-processing, same order, as ContextCompressor._generate_summary, with one change.
             # Hermes grounds the task snapshot in the newest user turn of the window. At the second
             # compaction the window opens with the head rows, which are older than the previous summary,
@@ -956,13 +1005,25 @@ class VccEngine(ContextCompressor):
             # user turn when there is one (what Hermes writes too), else the previous summary's request,
             # which the projector carried. Otherwise Hermes grounds it as always. This stays right
             # whatever Hermes does here later: it is only ever given turns newer than that request.
-            summary = _redact_lines(redact, body)
-            summary = cc._reinject_pruned_skill_markers(summary, pruned_skills)
             task_turns = turns_to_summarize[used:] if used and _names_a_request(redacted_previous) else turns_to_summarize
             # A row of Hermes's own about background work is no request, but one can stand behind it.
             task_turns = [row for row in map(projector.without_report, task_turns) if row]
-            summary = self._ground_historical_task_snapshot(summary, task_turns)
-            summary = self._augment_summary_lean(summary, _with_keys_redacted(redact, turns_to_summarize))
+            quoted_turns = _with_keys_redacted(redact, turns_to_summarize)
+
+            def finished(body: str) -> str:
+                text = _redact_lines(redact, body if has_user_turn else _force_no_user_task(body))
+                text = cc._reinject_pruned_skill_markers(text, pruned_skills)
+                text = self._ground_historical_task_snapshot(text, task_turns)
+                return self._augment_summary_lean(text, quoted_turns)
+
+            body = project(budget_chars=self._vcc_budget_chars(turns_to_summarize, redacted_previous))
+            summary = finished(body)
+            over = self._vcc_chars_over(summary, turns_to_summarize, previous, dropped_chars)
+            if over > 0 and len(body) - over >= _SMALLEST_REFIT_CHARS:
+                limit = max(len(body) - over - _REFIT_SAVES_CHARS, _SMALLEST_REFIT_CHARS)
+                smaller = finished(project(budget_chars=limit))
+                if len(smaller) < len(summary):
+                    summary = smaller
             self._validate_summary_user_provenance(summary, has_user_turn)
         except AuxiliaryExplicitCancellation:
             raise

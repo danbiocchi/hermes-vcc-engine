@@ -458,10 +458,11 @@ _EXIT_MEANING_RE = re.compile(r'"exit_code_meaning"\s*:\s*"((?:[^"\\]|\\.){0,300
 # command) and is passed over.
 # The pointer is matched with Hermes's own pattern (tools/results._ARCHIVE_POINTER_RE; in
 # tools/tool_result_storage.py before v0.23.6). Hermes writes the path "~/"-relative with "/" on every
-# system; a path with a space in it (a HERMES_HOME with a space) is no pointer to either.
+# system. A path with a space in it (a HERMES_HOME with a space) is a pointer to Hermes after v1.1.1 only.
+_ARCHIVE_POINTER = r' \u2014 full result: (?:\S*|(?:~/|/|[A-Za-z]:/)[^\r\n"]*/)cache/pruned/[A-Za-z0-9_.-]+'
 _TERMINAL_STUB_RE = re.compile(
     r"\[terminal\] ran `.{0,80}?` -> exit (?!0, \d+ lines? output \| last: )(-?\d+|\?), \d+ lines? output"
-    r"(?: \| last: [^\n]*?)?(?: \u2014 full result: \S*cache/pruned/[A-Za-z0-9_.-]+)?",
+    r"(?: \| last: [^\n]*?)?(?:" + _ARCHIVE_POINTER + ")?",
     re.DOTALL,
 )
 # A stub is read up to 2,000 chars, as Hermes reads a pointer stub only under 2,000 (tools/results.has_archive_pointer).
@@ -479,9 +480,12 @@ _JSON_PARSE_MAX = 256 * 1024
 _DECODER = json.JSONDecoder()
 # The other one-line stubs Hermes leaves in place of a result: a refused call, a result whose outcome the
 # stub does not say, and "[tool] arguments (N chars result)".
-_POINTER_RE = re.compile(r" \u2014 full result: \S*cache/pruned/[A-Za-z0-9_.-]+")
+_POINTER_RE = re.compile(_ARCHIVE_POINTER)
 _NOT_RUN_STUB_RE = re.compile(r"\[terminal\] did not run `.{0,80}?`(?: \| (.*))?", re.DOTALL)
 _REFUSED_STUB_RE = re.compile(r"\[[\w.-]+\](?: `.{0,60}?`)? ((?:BLOCKED|awaiting the user's approval), not run.*)", re.DOTALL)
+# After v1.1.1 a call that did not finish says so in its stub, where it read as done before.
+_ENDED_STUB_RE = re.compile(r"\[[\w.-]+\](?: `.{0,60}?`)? ((?:[A-Za-z' ]{1,40}, )?"
+                            r"(?:(not run)|did not complete|effect unknown; check before repeating))", re.DOTALL)
 _ANSWER_STUB = "[clarify] user responded: "
 _BARE_STUB_RE = re.compile(r"\[(?:[^\s\]]* output demoted at compaction \u2014 |Duplicate tool output|Tool output archived)")
 _SIZE_STUB_RE = re.compile(r"\[[\w.-]+\] .*?(?:\(([\d,]+ (?:chars(?: result)?|lines output))\)|-> \? matches(?: \(truncated\))?)", re.DOTALL)
@@ -950,6 +954,10 @@ def _result_from(text: str, limits: Limits, kind: int = 0, name: str = "") -> _R
         refusal = _REFUSED_STUB_RE.fullmatch(plain)
         if refusal:
             return _Result(False, "ERROR", clean(refusal.group(1), limits.error_chars, redact), [], names, outcome=_REFUSED)
+        ended = _ENDED_STUB_RE.fullmatch(plain)
+        if ended:
+            return _Result(False, "ERROR", clean(ended.group(1), limits.error_chars, redact), [], names,
+                           outcome=_NOT_RUN if ended.group(2) else _UNFINISHED)
         skipped = _NOT_RUN_STUB_RE.fullmatch(bare)
         if skipped:
             return _Result(False, "ERROR", clean(skipped.group(1) or "did not run", limits.error_chars, redact), [], names,

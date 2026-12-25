@@ -26,7 +26,7 @@ Restart Hermes: on Hermes v1.0 and later that is the gateway, where every sessio
 
 To go back, run `hermes config set context.engine compressor`.
 
-It needs Hermes `0.21.7` or newer and has no dependencies. The tests pass on `v0.21.7`, `v0.22.2`, `v0.22.4`, `v0.22.5`, every release from `v0.23.0` to `v0.23.6` and every release from `v1.0.0` to `v1.0.8`. On an older Hermes, the tests for things it does not have are skipped.
+It needs Hermes `0.21.7` or newer and has no dependencies. The tests pass on `v0.21.7`, `v0.22.2`, `v0.22.4`, `v0.22.5`, every release from `v0.23.0` to `v0.23.6` and every release from `v1.0.0` to `v1.1.1`. On an older Hermes, the tests for things it does not have are skipped.
 
 ## Is it for you?
 
@@ -158,7 +158,7 @@ The full list, including the private Hermes internals the engine relies on, is i
 ```bash
 git clone https://github.com/danbiocchi/hermes-vcc-engine && cd hermes-vcc-engine
 uv venv --python 3.14 && uv pip install pytest
-.venv/bin/python -m pytest tests -q          # 1037 tests; CI runs Python 3.11 to 3.14
+.venv/bin/python -m pytest tests -q          # 1054 tests; CI runs Python 3.11 to 3.14
 
 PY=$(ls -d ~/.hermes/tools/python-*/bin/python3 | head -1)
 $PY -I bench/proofs.py --synthetic           # the log and the lists against the stored rows, with planted errors; CPU only

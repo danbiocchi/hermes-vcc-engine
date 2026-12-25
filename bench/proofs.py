@@ -76,9 +76,10 @@ SESSION_ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 # context_compressor_prune.terminal_stub: a pruned terminal result, in every form since v0.21.7. The command
 # has at most 80 chars and is matched lazily, so a last output line that ends in stub wording is not read as
 # the command's own exit code. The same pattern as vcc/projector.py:_TERMINAL_STUB_RE (a test compares them).
+_POINTER = r' \u2014 full result: (?:\S*|(?:~/|/|[A-Za-z]:/)[^\r\n"]*/)cache/pruned/[A-Za-z0-9_.-]+'
 TERMINAL_STUB = re.compile(
     r"\[terminal\] ran `.{0,80}?` -> exit (?!0, \d+ lines? output \| last: )(-?\d+|\?), \d+ lines? output"
-    r"(?: \| last: [^\n]*?)?(?: \u2014 full result: \S*cache/pruned/[A-Za-z0-9_.-]+)?",
+    r"(?: \| last: [^\n]*?)?(?:" + _POINTER + ")?",
     re.DOTALL,
 )
 TERMINAL_STUB_MAX = 2000
@@ -93,7 +94,7 @@ SIZE_STUB = re.compile(r"\[[\w.-]+\] .*(?:\([\d,]+ (?:chars|chars result|lines o
 SILENT_TOOLS = ("search_files", "execute_code", "skill_view", "delegate_task", "tool_call")
 UNTRUSTED_TOOLS = ("web_", "browser_", "mcp_")
 UNREAD_NOTE = " \u2014 the full output was demoted unread"  # what follows is an excerpt of the output
-ARCHIVED = re.compile(r" \u2014 full result: \S*cache/pruned/[A-Za-z0-9_.-]+")
+ARCHIVED = re.compile(_POINTER)
 ANSWER_STUB = "[clarify] user responded: "
 # stubs that keep nothing of the result, its outcome included
 # stubs that say it themselves, whatever words their arguments have
@@ -103,10 +104,12 @@ WORKED_STUB = re.compile(r"\[search_files\] [^\n]* -> (?:at least )?\d[\d,]* mat
 FAILED_PROCESS_STUB = re.compile(r"\[process\] \S+ session=\S+ FAILED: exit code (-?\d+)")
 EMPTY_STUBS = re.compile(r"\[\S+ output demoted at compaction \u2014 |\[Duplicate tool output|\[Tool output archived\]")
 # agent/tool_executor.py, turn_tool_validation.py, replay_cleanup.py: the result Hermes writes for a call
-# that was never started, and for one that may have run
+# that was never started, and for one that may have run; after v1.1.1 their stubs say it too
 NEVER_RAN = re.compile(r"\[Tool execution (?:cancelled|skipped) \u2014 [^\n]*? was (?:skipped|not started)"
-                       r"|Tool '[^'\n]*' does not exist|Skipped: (?:another|other) tool call in this ")
-MAY_HAVE_RUN = re.compile(r"Error executing tool '|\[Tool execution (?:cancelled|interrupted) \u2014 |\[Orphan recovery: ")
+                       r"|Tool '[^'\n]*' does not exist|Skipped: (?:another|other) tool call in this "
+                       r"|\[[\w.-]+\](?: `[^\n]*`)? (?:(?:CANCELLED|FAILED|INTERRUPTED|TIMED OUT), )?not run(?: \u2014 |\Z)")
+MAY_HAVE_RUN = re.compile(r"Error executing tool '|\[Tool execution (?:cancelled|interrupted) \u2014 |\[Orphan recovery: "
+                          r"|\[[\w.-]+\](?: `[^\n]*`)? (?:[^`\n,]{1,40}, )?(?:did not complete|effect unknown; check before repeating)")
 # tools/terminal_hints.annotate_masked_success: exit 0 of a pipe or fallback while the output shows a failure
 MASKED_HINTS = ("exit_code 0 here is the status of ", "The test runner reported failed files despite ")
 # completion_notices/rendering.format_process_notification, one process; and the older web app's wording

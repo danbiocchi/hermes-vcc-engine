@@ -141,6 +141,29 @@ def test_every_hermes_terminal_stub_form_keeps_its_exit_code(stub, code):
         assert "\u2190 terminal exit 0: " in out and p.BLOCKED_HEADING not in out
 
 
+@pytest.mark.parametrize("ended, command, file", [
+    ("CANCELLED, not run", "not run", "write failed (not written)"),
+    ("not run", "not run", "write failed (not written)"),
+    ("INTERRUPTED, did not complete", "did not finish (effect unknown)", "write attempted (outcome unknown)"),
+    ("TIMED OUT, effect unknown; check before repeating", "did not finish (effect unknown)", "write attempted (outcome unknown)"),
+    ("effect unknown; check before repeating", "did not finish (effect unknown)", "write attempted (outcome unknown)"),
+])
+@pytest.mark.parametrize("pointer", ["", _POINTER])
+def test_a_stub_of_a_call_that_did_not_finish_is_no_success(ended, command, file, pointer):
+    """Hermes after v1.1.1 says it in the stub. The file was listed as written, the command as run."""
+    turns = [user("Build it."),
+             assistant("", [call("t1", "terminal", command="make all")]), result("t1", f"[terminal] `make all` {ended}{pointer}", "terminal"),
+             assistant("", [call("t2", "write_file", path="a.py")]), result("t2", f"[write_file] `a.py` {ended}{pointer}", "write_file")]
+    out = p.project(turns, budget_chars=8000)
+    assert f"- `make all` \u2014 {command}" in out and f"a.py \u2014 {file}" in out
+    assert f"\u2190 terminal ERROR: {ended}\n" in out + "\n" and f"\u2190 write_file ERROR: {ended}\n" in out + "\n"
+
+
+def test_an_archive_path_with_a_space_is_part_of_the_stub():
+    out = _stub_projection("[terminal] ran `make all` -> exit 2, 81 lines output \u2014 full result: ~/my hermes/cache/pruned/s1_x.json")
+    assert "- `make all` \u2014 failed (exit 2)" in out and "my hermes" not in out
+
+
 @pytest.mark.parametrize("text", [
     "[terminal] ran `make all` -> exit 2, 81 lines output\nand then the tool went on talking",
     "[terminal] ran `make all` -> exit 2, 81 lines output | last: one\ntwo",

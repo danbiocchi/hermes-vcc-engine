@@ -84,6 +84,8 @@ Hermes joins user rows that follow each other. From v1.0.8 on it notes the lengt
 | 20 | After a restart between the first and the second compaction, or when the first one came before the first request was answered, the first messages were logged after newer ones | after 0.6.1: the previous summary itself says that they are not in it yet |
 | 17 | A typed `/compress` topic made of common words matched most of the log | after 0.6.1: the lines of its rarest word come first |
 | 30 | Reasons were found by English words only | after 0.6.1: German, French, Spanish, Portuguese, Italian and Russian too |
+| 34 | The summary of a small window could be longer than the window, so Hermes refused the compaction or cut the summary ([issue 4](https://github.com/danbiocchi/hermes-vcc-engine/issues/4)) | after 0.6.1: such a summary is written once more with a smaller limit |
+| 35 | Hermes's main branch after v1.1.1 marks the rows in front of a summary, so the engine did not find them, and has stubs for calls that did not finish, which were read as done | after 0.6.1: both are read (tested on main of 2026-12-25) |
 
 ## By design
 

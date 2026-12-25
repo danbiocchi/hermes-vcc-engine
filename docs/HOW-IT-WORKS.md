@@ -505,7 +505,7 @@ Each summary is read back and merged into the next one, so what the rules above 
 
 ### Unit and integration tests
 
-`pytest -q` runs 1037 tests (`tests/`). None of them needs a model, a network or private data, and `HERMES_HOME` is a temporary folder that is removed at the end (`tests/conftest.py`).
+`pytest -q` runs 1054 tests (`tests/`). None of them needs a model, a network or private data, and `HERMES_HOME` is a temporary folder that is removed at the end (`tests/conftest.py`).
 
 - **The projector** (`test_projector.py`, `test_reading.py`) needs nothing but Python. `test_reading.py` has a test for each thing 0.6.0 and 0.6.1 read or say differently. Several tests generate sessions: chains of compactions compared with one projection of the same session, 500 sessions with one command run in front and in the background in random order (no failure may be hidden), hostile text in every place a transcript can carry it, and the size limit at every budget. `test_bench.py` builds 6,000 user rows from known requests, notes and notices and checks that the projector and the checker each find those parts.
 - **The engine** (`test_engine.py`, `test_payload.py`) needs a Hermes checkout (`HERMES_AGENT_DIR`) and is skipped without one. It runs full `compress()` passes on Hermes's own code, with a function in place of the summary model that fails the test when it is called. It loads the plugin through Hermes's loader, types `/vcc` through the command dispatchers of the gateway, the Webapp and the TUI, and drives Hermes's own prune and idle routes with each option off and on. The results of background commands are built with Hermes's own process registry, so a change of their form in a Hermes update fails a test.
@@ -737,7 +737,7 @@ Everything is optional and lives under `context.vcc` in `config.yaml`. Out-of-ra
 | Key | Default | Range | Effect |
 |---|---|---|---|
 | `budget_ratio` | `0.06` | 0.01–0.30 | Summary size as a share of the context window. Hermes allows at most 5%, so only a smaller value changes anything |
-| `min_budget_tokens` | `1500` | 300–50,000 | Smallest summary budget |
+| `min_budget_tokens` | `1500` | 300–50,000 | Smallest summary budget. A small window can get less (below) |
 | `max_budget_tokens` | `8000` | 500–100,000 | Largest summary budget |
 | `fallback_to_llm` | `true` | bool | If the summary raises an error, use Hermes's stock LLM summary for that pass |
 | `only_local_models` | `false` | bool | Write the summary only while the chat model runs locally. With a hosted model, Hermes's stock LLM summary runs instead, unless `/vcc on` is set (below) |
@@ -747,6 +747,10 @@ Everything is optional and lives under `context.vcc` in `config.yaml`. Out-of-ra
 ### The budget
 
 The budget is the smallest of `budget_ratio` × window, Hermes's own content-scaled summary budget, and `max_budget_tokens`, but never less than `min_budget_tokens` (`vcc/engine.py:_vcc_budget_chars`). Hermes's budget goes by the turns being compacted; the engine adds what the previous summary carries, up to Hermes's ceiling of 5% of the window, so that a small compaction after a large one does not squeeze the whole session. With a 98,304-token window that ceiling is 4,915 tokens, about 19,660 chars. Below about 1,000 tokens the summary can come down to its task, Goal and newest log lines, with whole sections left out and named (section 6). Hermes doesn't pass its `compression:` settings to plugin engines, so the engine reads the same keys the built-in compressor reads, with the same defaults: `threshold`, `protect_last_n`, `target_ratio`, the `proactive_prune_*` keys and the rest (`vcc/engine.py:_compressor_kwargs`).
+
+**Small windows.** Hermes compares the transcript before and after a compaction. When it grew, Hermes first cuts the summary to 8,000 chars, whatever stands there, and refuses the compaction if that is not enough. A budget alone does not prevent that: its floor of 2,000 tokens can be more than the window holds, and what Hermes puts around a summary is about 670 tokens more. So the engine measures the finished summary. If it is not shorter than what it replaces, counting what Hermes still adds to it (a frame, and a line with a path for each longer tool result), it is written once more with a limit that makes it about 100 tokens shorter (`vcc/engine.py:_vcc_chars_over`), also below `min_budget_tokens`. The previous summary, which it replaces too, counts in full. In 250 random sessions of small compactions, stored as Hermes stores them, the ones after the first that Hermes refused or cut went from 39 of 653 to 1 of 673, and 2% more log lines were left.
+
+A second try that would leave less than 3,000 chars is not made, because no log fits in that. A first window under about 1,800 to 2,000 tokens is therefore still refused by Hermes, and nothing is lost: the messages stay as they are.
 
 ### Hermes's tool-result prune (`cold_cache_prune`)
 
