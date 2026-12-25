@@ -159,6 +159,25 @@ def test_a_stub_of_a_call_that_did_not_finish_is_no_success(ended, command, file
     assert f"\u2190 terminal ERROR: {ended}\n" in out + "\n" and f"\u2190 write_file ERROR: {ended}\n" in out + "\n"
 
 
+@pytest.mark.parametrize("tool", ["terminal", "clarify"])
+@pytest.mark.parametrize("start", ["[clarify] user responded: ", "[terminal] ran `x` -> exit 1, 2 lines output | last: ", "[terminal] `x"])
+@pytest.mark.parametrize("repeats", [80, 40_000])  # just under the length of a stub, and a long text
+def test_a_result_full_of_archive_paths_takes_no_time(tool, start, repeats):
+    """A path may have spaces, so each start of a pointer can reach to the end of the text."""
+    turns = [user("Go."), assistant("", [call("t1", tool, command="x")]), result("t1", start + " \u2014 full result: /a b/" * repeats, tool)]
+    began = time.perf_counter()
+    p.project(turns, budget_chars=8000)
+    assert time.perf_counter() - began < 2  # over a minute before, for a long answer
+
+
+def test_text_behind_the_image_placeholder_is_kept():
+    """Hermes puts the placeholder in a part of its own. A part with more in it is the user's text, and is
+    looked through for keys like any other."""
+    note = "[Attached image \u2014 stripped after compression]"
+    assert p.content_text([{"type": "text", "text": note}, {"type": "text", "text": "Fix it."}]).split() == ["[image]", "Fix", "it."]
+    assert "Use the blue one" in p.content_text([{"type": "text", "text": note + " Use the blue one."}])
+
+
 def test_an_archive_path_with_a_space_is_part_of_the_stub():
     out = _stub_projection("[terminal] ran `make all` -> exit 2, 81 lines output \u2014 full result: ~/my hermes/cache/pruned/s1_x.json")
     assert "- `make all` \u2014 failed (exit 2)" in out and "my hermes" not in out

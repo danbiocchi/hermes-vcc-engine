@@ -260,7 +260,7 @@ def strip_think(text: str) -> str:
     return _THINK_BLOCK_RE.sub(" ", text)
 
 
-_STRIPPED_IMAGE = "[Attached image \u2014 stripped"  # what Hermes puts in an image's place at a compaction
+_STRIPPED_IMAGE = "[Attached image \u2014 stripped after compression]"  # what Hermes puts in an image's place at a compaction
 
 
 def content_text(content: Any) -> str:
@@ -277,7 +277,7 @@ def content_text(content: Any) -> str:
             elif type(part) is dict or isinstance(part, Mapping):
                 kind = part.get("type")
                 if kind in ("text", "input_text", "output_text") and isinstance(part.get("text"), str):
-                    parts.append("[image]" if part["text"].startswith(_STRIPPED_IMAGE) else part["text"])
+                    parts.append("[image]" if part["text"].strip() == _STRIPPED_IMAGE else part["text"])
                 elif kind in ("image_url", "input_image", "image"):
                     parts.append("[image]")
                 elif kind in ("file", "input_file", "document"):
@@ -480,7 +480,7 @@ _JSON_PARSE_MAX = 256 * 1024
 _DECODER = json.JSONDecoder()
 # The other one-line stubs Hermes leaves in place of a result: a refused call, a result whose outcome the
 # stub does not say, and "[tool] arguments (N chars result)".
-_POINTER_RE = re.compile(_ARCHIVE_POINTER)
+_POINTER_RE = re.compile(_ARCHIVE_POINTER)  # only for a text of at most _TERMINAL_STUB_MAX chars
 _NOT_RUN_STUB_RE = re.compile(r"\[terminal\] did not run `.{0,80}?`(?: \| (.*))?", re.DOTALL)
 _REFUSED_STUB_RE = re.compile(r"\[[\w.-]+\](?: `.{0,60}?`)? ((?:BLOCKED|awaiting the user's approval), not run.*)", re.DOTALL)
 # After v1.1.1 a call that did not finish says so in its stub, where it read as done before.
@@ -1230,7 +1230,9 @@ def _answers(text: str, asked: Mapping[str, Any], redact: Optional[Callable[[str
     199 chars."""
     text = _unwrap_untrusted(text).strip()
     if text.startswith(_ANSWER_STUB):
-        answer = _POINTER_RE.sub("", text[len(_ANSWER_STUB):]).strip()
+        answer = text[len(_ANSWER_STUB):].strip()
+        if len(text) <= _TERMINAL_STUB_MAX:  # no stub is longer, and the pattern is slow on a long text
+            answer = _POINTER_RE.sub("", answer).strip()
         try:
             answer = _stringify(json.loads(answer))
         except (ValueError, RecursionError):  # cut in the middle
